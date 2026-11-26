@@ -14,3 +14,135 @@
 - Reads: fork 200, upstream issues 200, private atavachron repo 404
 - Writes: branch 201, commit via contents API 201, draft PR in the fork; closed and deleted afterwards
 - GitHub's issues endpoint returns PRs too; two open flyctl issues already have PRs: triage must filter both
+
+## Nov 24–25: sandbox hardening and the sealed baseline
+
+- Broke our own first guard (Python `~/sealed.py`): sandboxed code could rewrite it, plant
+  `usercustomize.py`, or put a fake `setpriv` in `~/.local/bin` (ahead of `/usr/bin` in PATH).
+  The fake ran with `CapEff: 00000000a82435fb`, every inherited power.
+- Replaced it with `priv/worker/sealed` (static Go, root-owned `/usr/local/bin/atavachron-sealed`,
+  absolute paths, `--no-new-privs`). With the fake still planted: real command ran, CapEff 0,
+  guard and setpriv unwritable, socket unreachable, umount and the user-namespace trick held,
+  sudo blocked, `go test` ok.
+- SDK exec (`cmd`, `spawn`) runs commands directly: markers in every bash and zsh startup file
+  never fired; `SHELL` unset. Default exec PATH starts with `~/.local/bin` and has no Go or Ruby;
+  `env:` overrides it.
+- A Go-only PATH failed 3 Rails scanner tests (`rake`, `ruby`, `bundle` not found). Console PATH
+  minus `~/.local/bin`: 79/79 packages, 0 known failures, 68 s cold, 5 s warm.
+- Baseline v7 "atavachron baseline flyctl 3c7f64a sealed", created in 436 ms. Restore through the
+  SDK: ~24 s (the ~2 s earlier was the tiny spike Sprite). After it, repo and home are clean and
+  the suite takes 44 s, only `doc` re-running.
+- An API restore creates a "pre-restore <timestamp>" checkpoint (v8). Neither SDK can delete and
+  the REST docs list no delete, but `DELETE /v1/sprites/{name}/checkpoints/{id}` returns 204.
+  Deleted v8 and the old v3.
+- zsh's url-quote-magic escapes `;` after a pasted URL: quote URLs in commands.
+
+## Nov 25: harness core (B1–B3)
+
+- Records: `workers`, `runs`, `attempts`, `settings` in SQLite, JSON in TEXT columns. Worker
+  names must match the harness token's prefix, so the database can't hold the home Sprite.
+- The Sprites SDK keeps the token in plain structs (its client and the Authorization header),
+  with no redaction. `Atavachron.LogRedact` masks it in every log event, proven with a crashing
+  process holding a fake secret. No process keeps an SDK struct in its state.
+- The kill endpoint is in the API spec but not the SDK:
+  `POST /v1/sprites/{name}/exec/{session}/kill?signal=SIGKILL`. With `unshare --kill-child`, a
+  kill ends the whole tree: exit 137, and pgrep finds nothing. Owner death and timeouts kill too
+  (integration tests on worker-a).
+- Restore until exec is ready: 35–39 s through the live client (about 24 s of restore plus the
+  readiness wait). One restore leaves exactly one pre-restore checkpoint.
+- Admission controller: 9 offline tests covering limit, drain, retry first in line, chaos, kill,
+  timeout and one_for_all.
+- Settings never waits on the controller (it casts), which avoids a call-call deadlock while
+  the controller restarts.
+- Mistakes caught by the compiler: a nested `&` capture, and an unused default argument.
+
+## Nov 25: the first real attempts (B4)
+
+- Worker leases: the controller admits only when the limit allows and a worker is free.
+  Without them, two attempts on one worker would restore over each other.
+- Smoke attempt, scripted fixer: restore 38–49 s (cold), readiness under 1 s (1 probe),
+  about 7 s of API calls around it, fixer and diff about 1 s. Workers report cold again
+  within a minute of use.
+- Claude as fixer: `claude -p` sealed on worker-a, through the Sprites gateway with a
+  placeholder key. One-line README edit: $0.054, 3 turns, 6 s. The Anthropic console showed
+  $0.05 spent, which matches.
+- The gateway list works only from inside a Sprite, with no token ("authentication failed"
+  from the laptop). The worker sees only the Anthropic connection.
+- Dashboard tour: finished, chaos then retry, killed (final), limit 0 queues and 1 resumes.
+  All worked.
+- Chaos during a restore: the killed attempt's restore kept running (orphaned task), and try 2
+  asked for its own. Sprites handled both and try 2 finished, but its restore step took 94 s
+  (a 30 s timeout queued behind the first restore, 41 s of restore, 35 s of readiness).
+  Clean on release (B6) removes the overlap.
+- zsh's url-quote-magic also escaped a `}` after a URL inside a pasted heredoc.
+
+## Nov 25: clean workers on release (B6)
+
+- Before: every attempt restored its worker first. Restore 24–49 s plus ~7 s of API calls, for about 1 s of work. Chaos during a restore left the restore running (an orphaned task), and the retry's own restore took 94 s behind it.
+- Now the controller owns worker states (dirty, cleaning, clean, busy, broken) and cleans a worker when an attempt releases it. Only clean workers are leased, so restores never overlap. `Atavachron.Cleaner` is the only code that restores.
+- The attempt no longer restores. It checks the repo instead (sealed, read-only git): HEAD on the run's upstream commit, no changed or untracked paths. `git status` alone would miss a fixer that committed.
+- Live, run 11 (Script smoke) on worker-a: baseline 0 ms, clean check 851 ms, fix 368 ms, diff 266 ms = 1.5 s from lease to finished (was 50–60 s). The restore ran after the attempt.
+- Boot cleanings from cold: restores of 40.6 / 45.5 / 48.4 s, ready after ~0.6 s, whole cleaning 55–58 s. The worker reports cold again 5 s after a cleaning.
+- The first boot cleaning failed after its restore (76 s; the log said only "error"). The controller retried 5 s later and it worked. The Cleaner now logs the failed step and a safe reason.
+- Found in review and fixed: a worker removed and re-added mid-cleaning got cleaned twice; a Sprites call could outlive a killed caller. `Live.bounded/2` now has a watcher that kills the call when its caller dies (a link would pass crashes back to the caller).
+- With one worker, throughput is still ~1 attempt a minute: the restore moved off the attempt's path, not off the worker. Workers b and c make the difference.
+- 66 tests pass, 5 integration tests excluded.
+
+## Nov 25 (evening): P0 step 1, a hard spend cap
+
+- Research (OWASP LLM01/06/10, Meta's Rule of Two, the lethal trifecta, Chromium's Rule of 2, GitHub's Copilot agent, Anthropic's secure-deployment guide): nobody can reliably filter prompt injection, so contain it. Plan P0/P1/P2 is in the design doc.
+- New Anthropic workspace `atavachron` with a $10 monthly limit and alerts at $3 and $7. Key `sprites-gateway-atavachron`: 30 days, can't use the Admin API.
+- New Sprites Anthropic connection with that key, prefix `atavachron-worker-` only. The old connection (prefix `atavachron`: home and worker, uncapped key) is deleted, and its key is disabled.
+- Proof: run 12 (Claude smoke) cost $0.058 on the dashboard and $0.06 in the atavachron workspace.
+- The home Sprite is `atavachron` with the label `role:home`. Home-only connectors use that label, never a name prefix.
+- New gateway URL, the old one is gone:
+  https://api.sprites.dev/v1/gateway/anthropic/hV4XWILpESvpSqG9sUbZbw
+
+## Nov 25 (night): P0 step 2, the worker firewall
+
+- Sprites network policy on worker-a: allow api.sprites.dev (the gateway), deny everything else. Before/after probes: example.com 200 -> blocked, proxy.golang.org 200 -> blocked, api.sprites.dev reachable both times, 1.1.1.1 (raw IP) 301 -> blocked.
+- Found: a checkpoint restore wipes the policy (confirmed twice). So every attempt would have run without it.
+- Fix, fails closed in two layers: the Cleaner sets the rules after every restore and reads them back (exact match or the cleaning fails); every attempt runs a canary first (curl to example.com from inside the sandbox; only curl exit 6/7/28 counts as blocked).
+- The test fake's restore wipes the policy too, so the tests prove re-arming. 69 tests pass.
+- Live: rules present after the boot cleaning and after run 16's cleaning, set by the Cleaner. firewall_check 329 ms (run 16) and 213 ms (run 17); Claude works behind it. 1.1.1.1 still blocked after a restore.
+- Full flyctl suite behind the firewall, sealed, -count=1 (no test cache): exit 0, 79/79 packages. No test needs the internet.
+- Rule: tests as evidence always use -count=1; the baseline checkpoint carries Go's test cache.
+
+## Nov 26 (night): P0 steps 3-4, and the first real issue (dry run)
+
+- Claude runs with --disallowedTools WebFetch,WebSearch. WebSearch is done by the API, beyond the worker firewall, so only removing the tool closes it.
+- Intake (Atavachron.Issues): issue number or exact flyctl URL only; fetched from GitHub's API; open issue, not a PR, under 20,000 chars; hidden text (HTML comments, link reference definitions, invisible Unicode) removed before any model sees it and listed for the reviewer.
+- Prompts (Atavachron.Prompts): fixed template, issue between random markers, instructions before and after. preview prints exactly what Claude sees and returns that exact issue; the run stores issue hash, prompt and prompt hash.
+- Dry run, issue #5491 (HAR logs 0644), run 18: firewall_check 293 ms, fix 39.4 s, $0.080 of a $1 cap. Claude found the report's file path was wrong, fixed internal/httptracing/har.go with 0600 plus os.Chmod for pre-existing files (the human PR #5494 misses that case).
+- Review: Claude's test calls its new helper, so it doesn't compile on the baseline: no evidence; the human's test (Init/Finish via FLYCTL_OUTPUT_HAR) is the valid reproduction. Claude writes then chmods: a brief window; tighten first or write-and-rename.
+- Change: the fix prompt now requires tests through existing flyctl functions that compile on the original code.
+- P0 is complete: spend cap, worker firewall, no web tools, intake in code.
+
+## 2026-11-26: home harness gets its token; the seal is proven
+
+- Sprites API behind a connector: refused on purpose. The dashboard test said "URL
+  targets the Sprites API itself"; real calls through the gateway (HTTP and the exec
+  WebSocket) returned 403 "blocked: base URL targets the Sprites API itself".
+- Adopted the broker pattern: one Sprites token on the home Sprite in
+  /home/sprite/secrets/sprites_token (0600, 115 bytes), read once at boot by
+  Atavachron.TokenFile. Delivered clipboard -> sprite exec stdin; never shown.
+  Evaluated and rejected: hashing (the API needs the real token), local encryption
+  (key beside it), memory-only entry, service env. Future: a secrets manager behind
+  a connector.
+- First clean on the home harness: 57.3 s for a cold worker (restore 44.5 s, ready
+  0.4 s later). Policy read back with both rules; only v7 and v1 left.
+- Gateway list from the home Sprite shows only github-fork and TypeSafeAI (role:home).
+  The Anthropic connector is invisible there, so its URL stays configuration.
+- Raw worker, probed unsealed: user sprite with passwordless sudo; /.sprite/api.sock
+  is srw-rw-rw-; sprite-env creates and restores checkpoints; sprite-env curl passes
+  anything to the socket. A Sprite can't change its own network policy; URL auth is
+  outside-only (worker-a: sprite). A restore wipes the policy; a stop or wake does
+  not. /.sprite/policy/network.json is missing despite the docs.
+- Seal check added to every attempt (Atavachron.Seal). Smoke attempt on worker-a:
+  finished, evidence {"firewall":"verified","seal":"verified"}.
+- Flaky test found: AdmissionTest crash/retry, about 1 in 60 runs. The controller
+  monitors after start_child, so an instant crash reads as noproc. Fixed in the test
+  with :sys.get_state/1; production impact is a reason label only.
+- Laptop token 1169a3bb: its value was never in shell history or profiles; moved to
+  the macOS Keychain (atavachron-laptop), loaded only for live debugging.
+- Tests: 89 passed, 5 excluded.
