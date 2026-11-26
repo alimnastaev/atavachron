@@ -55,12 +55,10 @@ if config_env() == :prod do
   # want to use a different value for prod and you most likely don't want
   # to check this value into version control, so we use an environment
   # variable instead.
+  # Generated fresh at every start instead of stored anywhere: the home Sprite
+  # holds no secrets. The cost: a restart logs out open browser tabs.
   secret_key_base =
-    System.get_env("SECRET_KEY_BASE") ||
-      raise """
-      environment variable SECRET_KEY_BASE is missing.
-      You can generate one by calling: mix phx.gen.secret
-      """
+    System.get_env("SECRET_KEY_BASE") || Base.encode64(:crypto.strong_rand_bytes(48))
 
   host = System.get_env("PHX_HOST") || "example.com"
 
@@ -109,3 +107,22 @@ if config_env() == :prod do
   #
   # Check `Plug.SSL` for all available options in `force_ssl`.
 end
+
+# The atavachron harness token (scoped to atavachron-worker-*). Never logged:
+# Atavachron.LogRedact masks it everywhere.
+if sprites_token = System.get_env("SPRITES_TOKEN") do
+  config :atavachron, :sprites_token, sprites_token
+end
+
+# The Sprites gateway URL for the Anthropic connection. Not a secret: only
+# Sprites the connection's policy allows can use it.
+# Tests keep their placeholder whatever this shell has exported.
+if config_env() != :test do
+  if gateway = System.get_env("ANTHROPIC_GATEWAY_URL") do
+    config :atavachron, :anthropic_gateway_url, gateway
+  end
+end
+
+# Decision #35: on the home Sprite the Sprites token is read once at boot, by
+# Atavachron.TokenFile, from this file (mode 0600). The value is a path, not a secret.
+config :atavachron, :sprites_token_file, System.get_env("SPRITES_TOKEN_FILE")

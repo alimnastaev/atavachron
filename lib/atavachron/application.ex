@@ -7,6 +7,10 @@ defmodule Atavachron.Application do
 
   @impl true
   def start(_type, _args) do
+    # Before anything can log: the Sprites SDK keeps the token in plain structs.
+    Atavachron.TokenFile.load()
+    Atavachron.LogRedact.install([Application.get_env(:atavachron, :sprites_token)])
+
     children = [
       AtavachronWeb.Telemetry,
       Atavachron.Repo,
@@ -14,6 +18,9 @@ defmodule Atavachron.Application do
        repos: Application.fetch_env!(:atavachron, :ecto_repos), skip: skip_migrations?()},
       {DNSCluster, query: Application.get_env(:atavachron, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Atavachron.PubSub},
+      {Task.Supervisor, name: Atavachron.TaskSupervisor},
+      {DynamicSupervisor, name: Atavachron.SpriteClient.Relays, strategy: :one_for_one},
+      Atavachron.Harness,
       # Start a worker by calling: Atavachron.Worker.start_link(arg)
       # {Atavachron.Worker, arg},
       # Start to serve requests, typically the last entry

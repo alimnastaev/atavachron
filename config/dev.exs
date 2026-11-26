@@ -69,3 +69,9 @@ config :phoenix_live_view,
   debug_attributes: true,
   # Enable helpful, but potentially expensive runtime checks
   enable_expensive_runtime_checks: true
+
+# Worker Sprites: the real client (CLAUDE.md, "Testing").
+config :atavachron, :sprite_client, Atavachron.SpriteClient.Live
+
+# Show the harness's own info lines, not every SQL query.
+config :logger, level: :info

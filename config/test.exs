@@ -30,3 +30,14 @@ config :phoenix_live_view,
 # Sort query params output of verified routes for robust url comparisons
 config :phoenix,
   sort_verified_routes_query_params: true
+
+# Worker Sprites: an in-memory fake, so tests never touch a real Sprite.
+config :atavachron, :sprite_client, Atavachron.SpriteClient.Fake
+
+# Tests start their own named Settings and controller copies.
+config :atavachron, start_harness: false
+
+# A placeholder gateway; tests never call it.
+config :atavachron, :anthropic_gateway_url, "https://gateway.test/anthropic"
+
+config :atavachron, :github_req_options, plug: {Req.Test, Atavachron.Issues}

@@ -1,0 +1,193 @@
+defmodule Atavachron.AttemptTest do
+  # Uses the database and the named fake, so these run serially.
+  use Atavachron.DataCase, async: false
+  @moduletag :capture_log
+
+  alias Atavachron.Attempt
+  alias Atavachron.Records.Attempt, as: AttemptRecord
+  alias Atavachron.Records.Run
+  alias Atavachron.SpriteClient
+  alias Atavachron.SpriteClient.Fake
+  alias Atavachron.Workers
+
+  @worker "atavachron-worker-a"
+  @sha "3c7f64a2740792d4bf5d30f91a8772ad22120c1f"
+  @baseline "atavachron baseline flyctl 3c7f64a sealed"
+  @diff "diff --git a/README.md b/README.md\n+atavachron smoke test\n"
+  @fixer_argv ["/bin/sh", "-c", "echo 'atavachron smoke test' >> README.md"]
+  @fixer {:command, @fixer_argv}
+  # The canary on a worker whose firewall works: curl couldn't resolve the host.
+  @closed [{:out, "6\n"}, {:exit, 0}]
+  # What the clean check prints on a clean worker: HEAD, and no changes.
+  @clean [{:out, @sha <> "\n"}, {:exit, 0}]
+
+  setup do
+    start_supervised!(Fake)
+    {:ok, _} = Workers.register(@worker, @baseline, @sha)
+    Fake.add_checkpoint(@worker, @baseline)
+
+    run =
+      %Run{}
+      |> Run.changeset(%{
+        issue_number: 0,
+        issue_title: "smoke test",
+        issue_url: "https://github.com/superfly/flyctl",
+        upstream_sha: @sha
+      })
+      |> Repo.insert!()
+
+    %{run: run}
+  end
+
+  defp job(run, worker \\ @worker) do
+    %{
+      id: {run.id, "A"},
+      run_id: run.id,
+      label: "A",
+      try: 1,
+      worker: worker,
+      upstream_sha: @sha,
+      fixer: @fixer
+    }
+  end
+
+  # Runs one attempt to its end and returns its exit reason.
+  defp run_attempt(job) do
+    Process.flag(:trap_exit, true)
+    {:ok, pid} = Attempt.start_link(job)
+    assert_receive {:EXIT, ^pid, reason}, 5_000
+    reason
+  end
+
+  # The worker as the fake plays it: the firewall canary, the clean check, the
+  # diff, and the fixer.
+  defp script(fix_steps, check_steps \\ @clean, canary_steps \\ @closed) do
+    Fake.script(fn _worker, argv ->
+      case argv do
+        ["/bin/sh", "-c", "curl " <> _] -> canary_steps
+        ["/bin/sh", "-c", "git -c core.fsmonitor=false rev-parse" <> _] -> check_steps
+        ["/bin/sh", "-c", "git add -A" <> _] -> [{:out, @diff}, {:exit, 0}]
+        _fixer -> fix_steps
+      end
+    end)
+  end
+
+  # Every command the attempt ran on the worker, in order.
+  defp commands, do: for({:spawn_sealed, _worker, argv, _env} <- Fake.calls(), do: argv)
+
+  test "on a clean worker behind a working firewall: runs the fixer, stores the diff, never restores",
+       %{run: run} do
+    script([{:out, "fixed\n"}, {:exit, 0}])
+
+    assert run_attempt(job(run)) == :normal
+
+    record = Repo.get_by!(AttemptRecord, run_id: run.id, label: "A")
+    assert %{state: "finished", diff: @diff, try_number: 1} = record
+    assert record.output_tail =~ "fixed"
+    assert record.evidence["firewall"] == "verified"
+
+    assert [
+             ["/bin/sh", "-c", "curl " <> _],
+             ["/bin/sh", "-c", "# atavachron seal probe" <> _],
+             ["/bin/sh", "-c", "git -c core.fsmonitor=false rev-parse" <> _],
+             @fixer_argv,
+             ["/bin/sh", "-c", "git add -A" <> _]
+           ] = commands()
+
+    refute Enum.any?(Fake.calls(), &match?({:restore_checkpoint, _, _}, &1))
+    assert {:ok, [%{comment: @baseline}]} = SpriteClient.list_checkpoints(@worker)
+  end
+
+  test "an open firewall stops the attempt before anything else runs on the worker",
+       %{run: run} do
+    script([{:exit, 0}], @clean, [{:out, "0\n"}, {:exit, 0}])
+
+    assert run_attempt(job(run)) == :infra_error
+
+    assert Repo.get_by!(AttemptRecord, run_id: run.id).error ==
+             "firewall: open: the canary reached example.com"
+
+    assert [["/bin/sh", "-c", "curl " <> _]] = commands()
+  end
+
+  test "a canary that can't tell also stops it: the firewall must be proven closed",
+       %{run: run} do
+    script([{:exit, 0}], @clean, [{:out, "127\n"}, {:exit, 0}])
+
+    assert run_attempt(job(run)) == :infra_error
+
+    assert Repo.get_by!(AttemptRecord, run_id: run.id).error ==
+             "firewall: canary inconclusive (curl exit 127)"
+
+    refute @fixer_argv in commands()
+  end
+
+  test "an open seal stops the attempt before the fixer ever runs", %{run: run} do
+    script([{:exit, 0}])
+
+    Fake.seal([
+      {:out, "sudo=open\nsocket=blocked\nCapEff:\t0000000000000000\nNoNewPrivs:\t0\n"},
+      {:exit, 0}
+    ])
+
+    assert run_attempt(job(run)) == :infra_error
+
+    assert Repo.get_by!(AttemptRecord, run_id: run.id).error ==
+             "seal: open: sudo, no_new_privs"
+
+    assert [
+             ["/bin/sh", "-c", "curl " <> _],
+             ["/bin/sh", "-c", "# atavachron seal probe" <> _]
+           ] = commands()
+  end
+
+  test "a probe that can't tell also stops it: the seal must be proven", %{run: run} do
+    script([{:exit, 0}])
+    Fake.seal([{:out, "sudo=blocked\n"}, {:exit, 0}])
+
+    assert run_attempt(job(run)) == :infra_error
+
+    assert Repo.get_by!(AttemptRecord, run_id: run.id).error ==
+             "seal: probe inconclusive (probe reported 1 of 4 facts)"
+
+    refute @fixer_argv in commands()
+  end
+
+  test "a worker with changes in its repo is refused before the fixer runs, and retried",
+       %{run: run} do
+    script([{:exit, 0}], [{:out, @sha <> "\n M README.md\n?? scratch.txt\n"}, {:exit, 0}])
+
+    assert run_attempt(job(run)) == :infra_error
+
+    assert %{state: "failed", error: "clean_check: worker repo is not clean: 2 changed"} =
+             Repo.get_by!(AttemptRecord, run_id: run.id)
+
+    refute @fixer_argv in commands()
+  end
+
+  test "a worker whose repo moved off the upstream commit is refused", %{run: run} do
+    script([{:exit, 0}], [{:out, String.duplicate("1", 40) <> "\n"}, {:exit, 0}])
+
+    assert run_attempt(job(run)) == :infra_error
+
+    assert Repo.get_by!(AttemptRecord, run_id: run.id).error ==
+             "clean_check: worker repo is on 1111111, run needs 3c7f64a"
+
+    refute @fixer_argv in commands()
+  end
+
+  test "a fixer that fails is recorded and not retried", %{run: run} do
+    script([{:out, "no idea\n"}, {:exit, 1}])
+
+    assert run_attempt(job(run)) == :normal
+    assert %{state: "failed", error: "fix: exit 1"} = Repo.get_by!(AttemptRecord, run_id: run.id)
+  end
+
+  test "a worker on another upstream commit is never touched", %{run: run} do
+    {:ok, _} = Workers.register("atavachron-worker-c", @baseline, String.duplicate("0", 40))
+
+    assert run_attempt(job(run, "atavachron-worker-c")) == :infra_error
+    assert Repo.get_by!(AttemptRecord, run_id: run.id).error =~ "baseline"
+    assert commands() == []
+  end
+end
