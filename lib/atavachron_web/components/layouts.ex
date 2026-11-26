@@ -1,81 +1,60 @@
 defmodule AtavachronWeb.Layouts do
   @moduledoc """
-  This module holds layouts and related functionality
-  used by your application.
+  Layouts: the HTML skeleton (root.html.heex) and the app frame around every
+  page.
   """
   use AtavachronWeb, :html
 
-  # Embed all files in layouts/* within this module.
-  # The default root.html.heex file contains the HTML
-  # skeleton of your application, namely HTML headers
-  # and other static content.
   embed_templates "layouts/*"
 
+  @repo_url "https://github.com/alimnastaev/atavachron"
+
   @doc """
-  Renders your app layout.
-
-  This function is typically invoked from every template,
-  and it often contains your application menu, sidebar,
-  or similar.
-
-  ## Examples
+  The app frame: header with the name, the repository link and the theme
+  toggle, then the page.
 
       <Layouts.app flash={@flash}>
         <h1>Content</h1>
       </Layouts.app>
-
   """
   attr :flash, :map, required: true, doc: "the map of flash messages"
-
-  attr :current_scope, :map,
-    default: nil,
-    doc: "the current [scope](https://phoenix.hexdocs.pm/scopes.html)"
-
+  attr :current_scope, :map, default: nil
   slot :inner_block, required: true
 
   def app(assigns) do
+    assigns = assign(assigns, :repo_url, @repo_url)
+
     ~H"""
-    <header class="navbar px-4 sm:px-6 lg:px-8">
+    <header class="navbar border-b border-base-300 px-4 sm:px-6 lg:px-8">
       <div class="flex-1">
-        <a href="/" class="flex-1 flex w-fit items-center gap-2">
-          <img src={~p"/images/logo.svg"} width="36" />
-          <span class="text-sm font-semibold">v{Application.spec(:phoenix, :vsn)}</span>
-        </a>
+        <a href="/" class="text-lg font-semibold tracking-tight">atavachron</a>
       </div>
       <div class="flex-none">
-        <ul class="flex px-1 space-x-4 items-center">
+        <ul class="flex items-center gap-3 px-1">
           <li>
-            <a href="https://phoenixframework.org/" class="btn btn-ghost">Website</a>
-          </li>
-          <li>
-            <a href="https://github.com/phoenixframework/phoenix" class="btn btn-ghost">GitHub</a>
+            <a href={@repo_url} class="btn btn-ghost btn-sm" target="_blank" rel="noopener noreferrer">
+              <.icon name="hero-code-bracket" class="size-4" /> GitHub
+            </a>
           </li>
           <li>
             <.theme_toggle />
-          </li>
-          <li>
-            <a href="https://phoenix.hexdocs.pm/overview.html" class="btn btn-primary">
-              Get Started <span aria-hidden="true">&rarr;</span>
-            </a>
           </li>
         </ul>
       </div>
     </header>
 
-    <main class="px-4 py-20 sm:px-6 lg:px-8">
-      <div class="mx-auto max-w-2xl space-y-4">
+    <main class="px-4 py-10 sm:px-6 lg:px-8">
+      <div class="mx-auto max-w-5xl space-y-4">
         {render_slot(@inner_block)}
       </div>
     </main>
 
-    <.flash_group flash={@flash} />
+    <div class="[&_.toast]:mt-14"><.flash_group flash={@flash} /></div>
     """
   end
 
   @doc """
   Shows the flash group with standard titles and content.
-
-  ## Examples
 
       <.flash_group flash={@flash} />
   """

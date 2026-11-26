@@ -17,7 +17,7 @@ defmodule AtavachronWeb.Router do
   scope "/", AtavachronWeb do
     pipe_through :browser
 
-    get "/", PageController, :home
+    live "/", DashboardLive
   end
 
   # Other scopes may use custom stacks.
