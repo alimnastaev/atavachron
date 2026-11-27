@@ -9,7 +9,7 @@ defmodule AtavachronWeb.DashboardLive do
 
   import Ecto.Query
 
-  alias Atavachron.{Admission, Repo, Runs, Settings}
+  alias Atavachron.{Admission, Issues, Repo, Runs, Settings, Triage}
   alias Atavachron.Records.Attempt
 
   @events_shown 30
@@ -19,7 +19,18 @@ defmodule AtavachronWeb.DashboardLive do
   @impl true
   def mount(_params, _session, socket) do
     if connected?(socket), do: Phoenix.PubSub.subscribe(Atavachron.PubSub, "admission")
-    {:ok, socket |> assign(page_title: "Harness", events: []) |> refresh()}
+
+    {:ok,
+     socket
+     |> assign(
+       page_title: "Harness",
+       triage: nil,
+       events: [],
+       issue_ref: "",
+       issue: nil,
+       intake_error: nil
+     )
+     |> refresh()}
   end
 
   @impl true
@@ -66,7 +77,7 @@ defmodule AtavachronWeb.DashboardLive do
 
   def handle_event("kill", %{"run" => run, "label" => label}, socket) do
     with {run_id, ""} <- Integer.parse(run),
-         true <- label in ~w(A B C),
+         true <- label in ~w(A B C R V),
          :ok <- Admission.kill({run_id, label}) do
       {:noreply, info(socket, "Killed attempt #{label} of run #{run_id}.")}
     else
@@ -86,6 +97,42 @@ defmodule AtavachronWeb.DashboardLive do
     :exit, _down -> {:noreply, put_flash(socket, :error, "The harness isn't running.")}
   end
 
+  # Intake: what the browser sends only picks which flyctl issue to fetch. The
+  # issue a person previewed lives in the assigns, on the server, and the run
+  # takes exactly that, never anything from the browser and never a re-fetch.
+  def handle_event("preview_issue", %{"ref" => ref}, socket) do
+    socket = assign(socket, issue_ref: String.slice(ref, 0, 200))
+
+    with {:ok, number} <- Issues.parse_ref(ref),
+         {:ok, issue} <- Issues.fetch(number) do
+      {:noreply, assign(socket, issue: issue, intake_error: nil, triage: Triage.check(issue))}
+    else
+      {:error, reason} ->
+        {:noreply, assign(socket, issue: nil, intake_error: intake_error(reason))}
+    end
+  end
+
+  def handle_event("run_issue", _params, %{assigns: %{issue: nil}} = socket),
+    do: {:noreply, put_flash(socket, :error, "Preview an issue first.")}
+
+  def handle_event("run_issue", _params, %{assigns: %{triage: %{block: block}}} = socket)
+      when is_binary(block),
+      do: {:noreply, put_flash(socket, :error, block)}
+
+  def handle_event("run_issue", _params, %{assigns: %{issue: issue}} = socket) do
+    {:ok, run} = Runs.dry_run(issue, checks: Triage.to_record(socket.assigns.triage))
+
+    {:noreply,
+     socket
+     |> assign(issue: nil, issue_ref: "")
+     |> info("Started run #{run.id}: one attempt on flyctl ##{issue.number}, capped at $1.")
+     |> refresh()}
+  rescue
+    Ecto.NoResultsError -> {:noreply, put_flash(socket, :error, "No worker is registered.")}
+  catch
+    :exit, _down -> {:noreply, put_flash(socket, :error, "The harness isn't running.")}
+  end
+
   # Confirmations disappear after a few seconds; errors stay until closed.
   @info_ms 4_000
 
@@ -94,6 +141,20 @@ defmodule AtavachronWeb.DashboardLive do
     Process.send_after(self(), {:clear_info, ref}, @info_ms)
     socket |> put_flash(:info, message) |> assign(info_ref: ref)
   end
+
+  defp intake_error(:not_a_flyctl_issue),
+    do: "Enter a flyctl issue number, like 5491, or its github.com/superfly/flyctl/issues URL."
+
+  defp intake_error(:not_found), do: "GitHub has no flyctl issue with that number."
+
+  defp intake_error({:http, status}) when status in [403, 429],
+    do: "GitHub refused the request (HTTP #{status}), probably its rate limit. Try again later."
+
+  defp intake_error({:http, status}), do: "GitHub answered HTTP #{status}. Try again later."
+  defp intake_error(reason) when is_binary(reason), do: "Couldn't reach GitHub. Try again later."
+
+  defp intake_error(reason) when is_atom(reason),
+    do: "Intake refused this issue: #{String.replace(Atom.to_string(reason), "_", " ")}."
 
   defp refresh(socket) do
     assign(socket,
@@ -156,6 +217,113 @@ defmodule AtavachronWeb.DashboardLive do
           </div>
           <span :if={is_nil(@limit)} class="badge badge-error">harness down</span>
         </header>
+
+        <section id="intake" class="card bg-base-200">
+          <div class="card-body gap-3 p-5">
+            <h2 class="card-title text-base">Run on a flyctl issue</h2>
+            <form id="intake-form" phx-submit="preview_issue" class="flex gap-2">
+              <input
+                type="text"
+                name="ref"
+                value={@issue_ref}
+                placeholder="5491, or the issue's github.com address"
+                maxlength="200"
+                autocomplete="off"
+                class="input input-sm grow font-mono"
+              />
+              <button
+                type="submit"
+                class="btn btn-sm btn-soft btn-primary"
+                phx-disable-with="Fetching..."
+              >
+                <.icon name="hero-magnifying-glass" class="size-4" /> Preview
+              </button>
+            </form>
+            <p :if={@intake_error} class="text-sm text-error font-medium">{@intake_error}</p>
+            <p :if={is_nil(@issue) and is_nil(@intake_error)} class="text-xs opacity-70">
+              Only a real, open flyctl issue gets in: the harness fetches GitHub's copy and checks it, you read it here, and exactly this text is what Claude sees.
+            </p>
+
+            <div :if={@issue} id="issue-preview" class="space-y-3">
+              <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <h3 class="font-semibold">
+                  <a href={@issue.url} target="_blank" rel="noopener noreferrer" class="link">#{@issue.number}</a>
+                  {@issue.title}
+                </h3>
+                <span class="text-xs font-mono opacity-70">
+                  updated {@issue.updated_at} · sha256 {String.slice(@issue.sha256, 0, 12)}
+                </span>
+              </div>
+              <div class="text-xs">
+                <p class="font-medium">Removed before any model sees it:</p>
+                <ul class="list-disc pl-5 opacity-80">
+                  <li :for={h <- @issue.hidden}>{h}</li>
+                  <li :if={@issue.hidden == []}>nothing</li>
+                </ul>
+              </div>
+              <details open>
+                <summary class="text-xs cursor-pointer opacity-70">
+                  Body, exactly as Claude will see it (untrusted text)
+                </summary>
+                <pre
+                  id="issue-body"
+                  class="text-xs whitespace-pre-wrap bg-base-100 p-2 mt-1 max-h-80 overflow-y-auto"
+                >{@issue.body}</pre>
+              </details>
+              <div id="triage" class="text-xs space-y-1">
+                <p class="font-medium">Pull requests that reference this issue:</p>
+                <ul :if={@triage.prs != []} class="list-disc pl-5">
+                  <li :for={pr <- @triage.prs}>
+                    <a href={pr.url} target="_blank" rel="noopener noreferrer" class="link">#{pr.number}</a>
+                    {pr.title} <span class="opacity-70">({pr.state})</span>
+                  </li>
+                </ul>
+                <p :if={@triage.prs == [] and is_nil(@triage.block)} class="opacity-80">none</p>
+                <p :if={@triage.block} class="text-error font-medium">{@triage.block}</p>
+                <p
+                  :if={is_list(@triage.missing) and @triage.missing != []}
+                  class="text-warning font-medium"
+                >
+                  Names files that aren't in flyctl at {@triage.baseline}: {Enum.join(
+                    @triage.missing,
+                    ", "
+                  )}. The report may be inaccurate; read it closely.
+                </p>
+                <p :if={@triage.missing == :unknown} class="opacity-70">
+                  Couldn't read flyctl's file list, so the files it names weren't checked.
+                </p>
+              </div>
+              <div :if={@triage.jev.status == :ok} id="jev" class="text-xs space-y-1">
+                <p>
+                  <span class="font-medium">Jev ({@triage.jev.model}):</span> {@triage.jev.summary}
+                </p>
+                <p>
+                  Recommendation:
+                  <span class={["badge badge-sm", @triage.jev.badge]}>{@triage.jev.recommendation}</span>
+                  <span class="opacity-70">advice only; you decide.</span>
+                </p>
+                <p :for={flag <- @triage.jev.flags} class="text-warning font-medium">{flag}</p>
+              </div>
+              <p :if={@triage.jev.status == :unavailable} class="text-xs opacity-70">
+                Jev is unavailable ({@triage.jev.reason}), so there's no triage advice. You decide.
+              </p>
+              <div class="flex items-center gap-3">
+                <button
+                  phx-click="run_issue"
+                  phx-disable-with="Starting..."
+                  class="btn btn-sm btn-primary"
+                  disabled={is_nil(@limit) or not is_nil(@triage.block)}
+                >
+                  <.icon name="hero-play" class="size-4" /> Run one attempt
+                  <span class="text-xs font-normal opacity-70">≤ $1</span>
+                </button>
+                <p class="text-xs opacity-70">
+                  One Claude attempt on worker-a. The diff appears under Recent attempts; nothing is posted anywhere.
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
 
         <section class="grid gap-4 md:grid-cols-3">
           <div class="card bg-base-200">

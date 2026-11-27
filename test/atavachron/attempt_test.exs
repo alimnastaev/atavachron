@@ -190,4 +190,75 @@ defmodule Atavachron.AttemptTest do
     assert Repo.get_by!(AttemptRecord, run_id: run.id).error =~ "baseline"
     assert commands() == []
   end
+
+  # Attempt V of the reproduction gate: the verify fixer.
+  alias Atavachron.Repro
+
+  @boundary "ATAVACHRON-RUN-attempt"
+  @test_diff """
+  diff --git a/smoke_test.go b/smoke_test.go
+  new file mode 100644
+  index 0000000..1111111
+  --- /dev/null
+  +++ b/smoke_test.go
+  @@ -0,0 +1,5 @@
+  +package main
+  +
+  +import "testing"
+  +
+  +func TestSmoke(t *testing.T) { t.Fatal("bug") }
+  """
+
+  # Three verify runs in which TestSmoke ends with `action`.
+  defp verify_output(action) do
+    Enum.map_join(1..3, fn n ->
+      events = [
+        %{"Action" => "run", "Test" => "TestSmoke"},
+        %{"Action" => "output", "Test" => "TestSmoke", "Output" => "    smoke_test.go:5: bug\n"},
+        %{"Action" => action, "Test" => "TestSmoke"}
+      ]
+
+      Enum.join(["#{@boundary} run #{n}" | Enum.map(events, &Jason.encode!/1)], "\n") <> "\n"
+    end)
+  end
+
+  defp verify_job(run) do
+    {:ok, repro} = Repro.check_diff(@test_diff)
+    %{job(run) | id: {run.id, "V"}, label: "V", fixer: {:verify, repro, @boundary}}
+  end
+
+  test "verify: the verdict is recorded as evidence of a finished attempt", %{run: run} do
+    script([{:out, verify_output("fail")}, {:exit, 0}])
+    job = verify_job(run)
+
+    assert run_attempt(job) == :normal
+
+    record = Repo.get_by!(AttemptRecord, run_id: run.id, label: "V")
+    assert %{state: "finished", diff: @diff, output_tail: "    smoke_test.go:5: bug"} = record
+    assert %{"verdict" => "reproduced", "runs" => [_, _, _]} = record.evidence["fixer"]
+
+    {:verify, repro, _boundary} = job.fixer
+    assert Repro.verify_argv(repro, @boundary) in commands()
+  end
+
+  test "verify: a test that doesn't apply is a verdict, not an infra error", %{run: run} do
+    script([{:out, "error: patch failed: smoke_test.go:1\n"}, {:exit, 90}])
+
+    assert run_attempt(verify_job(run)) == :normal
+
+    assert %{
+             "verdict" => "not_reproduced",
+             "reason" => "the test diff didn't apply to a clean copy"
+           } =
+             Repo.get_by!(AttemptRecord, run_id: run.id, label: "V").evidence["fixer"]
+  end
+
+  test "verify: no Go in the sandbox is an infra error, so the controller retries", %{run: run} do
+    script([{:exit, 91}])
+
+    assert run_attempt(verify_job(run)) == :infra_error
+
+    assert Repo.get_by!(AttemptRecord, run_id: run.id, label: "V").error ==
+             "fix: go isn't on PATH in the sandbox"
+  end
 end

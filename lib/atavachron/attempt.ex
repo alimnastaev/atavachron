@@ -9,7 +9,7 @@ defmodule Atavachron.Attempt do
     1. check the worker's baseline is on the run's upstream commit;
     2. check the firewall is enforced, from inside the sandbox (a canary);
     3. check the worker's repo really is clean: HEAD on that commit, no changes;
-    4. run the fixer: `{:command, argv}` or `{:claude, prompt, opts}`;
+    4. run the fixer: `{:command, argv}`, `{:claude, prompt, opts}` or `{:verify, repro, boundary}`;
     5. capture the diff with sealed git and store it.
 
   A failure of the worker or the network, an open or unproven firewall, or a
@@ -21,7 +21,7 @@ defmodule Atavachron.Attempt do
   require Logger
 
   alias Atavachron.Records.Attempt, as: AttemptRecord
-  alias Atavachron.{Claude, Firewall, Repo, SpriteClient, Workers}
+  alias Atavachron.{Claude, Firewall, Repo, Repro, SpriteClient, Workers}
 
   # Step 3, read-only. Prints HEAD, then one line per changed or untracked
   # path. stderr is dropped so a git warning can't pass for a change; a failure
@@ -198,6 +198,27 @@ defmodule Atavachron.Attempt do
             if result["is_error"],
               do: {:fixer_failed, to_string(result["subtype"] || "error"), fix},
               else: {:ok, fix}
+        end
+
+      {:error, reason} ->
+        {:infra_error, :fix, why(reason)}
+    end
+  end
+
+  # The reproduction gate's check (attempt V): apply the test R wrote to this
+  # clean copy and run it three times (Repro). A verdict, reproduced or not, is
+  # a finished attempt; only a broken sandbox (no Go, a failed exec) is an infra
+  # error. V uses Claude's environment because Go is on PATH there; the test
+  # already ran under it during R.
+  defp fix(%{fixer: {:verify, repro, boundary}, worker: worker}) do
+    case SpriteClient.run_sealed(worker, Repro.verify_argv(repro, boundary),
+           env: Claude.env(),
+           timeout: @fix_timeout
+         ) do
+      {:ok, %{code: code, output: output}} ->
+        case Repro.result(code, output, repro.test, boundary) do
+          {:ok, verdict} -> {:ok, %{output: verdict["failure"] || "", meta: verdict}}
+          {:error, message} -> {:infra_error, :fix, message}
         end
 
       {:error, reason} ->

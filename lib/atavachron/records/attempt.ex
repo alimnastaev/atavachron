@@ -46,7 +46,7 @@ defmodule Atavachron.Records.Attempt do
       :finished_at
     ])
     |> validate_required([:run_id, :worker_id, :label, :try_number, :state])
-    |> validate_inclusion(:label, ~w(A B C))
+    |> validate_inclusion(:label, ~w(A B C R V))
     |> validate_inclusion(:state, @states)
     |> validate_number(:try_number, greater_than: 0)
     |> unique_constraint([:run_id, :label, :try_number])

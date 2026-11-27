@@ -12,6 +12,7 @@ defmodule Atavachron.Records.Run do
     field :issue_url, :string
     field :upstream_sha, :string
     field :state, :string, default: "new"
+    field :attempt_count, :integer, default: 1
     field :triage, :map, default: %{}
     field :repro, :map, default: %{}
     field :winner_label, :string

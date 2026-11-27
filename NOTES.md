@@ -146,3 +146,60 @@
 - Laptop token 1169a3bb: its value was never in shell history or profiles; moved to
   the macOS Keychain (atavachron-laptop), loaded only for live debugging.
 - Tests: 89 passed, 5 excluded.
+
+## 2026-11-26 evening / 11-27 morning: first real issues, runs settle
+
+- Intake on the dashboard: number or exact flyctl URL -> GitHub fetch -> preview held
+  in the LiveView -> Run one attempt (<= $1). Typed "Hello! How are you? Can I use
+  you?": refused before any request; count of that text in the service log: 0.
+- Run 4, #5491 (HAR file 0644): 0644 -> 0600 in internal/httptracing/har.go, test via
+  existing Init()/Finish(); firewall + seal verified; issue sha 214eff7147da matched the
+  preview; 8 turns, 34.8 s, $0.077. Upstream PR #5494 already open -> no PR from us.
+  The issue named internal/har/har.go, which doesn't exist.
+- Run 5, #5493 (SFTP on Windows): no change; the code described doesn't exist. $0.078.
+  Same author and day as #5491.
+- Run 6, #5363 (403 on secrets list): help-text change + a test asserting its own new
+  wording; the reporter's direct API call also got 403, so the cause is server-side.
+  $0.226.
+- Prompt rules added from these runs: stop if the cause isn't in this repo; test the
+  reported behaviour, never the fix's own text; no environment dependence (umask);
+  no unverifiable claims about Fly's servers.
+- Runs settle now (attempt_count, Runs.settle/2 from the Recorder, boot recovery).
+  First deploy: runs 1-2 (queued smoke runs lost in a restart) -> failed; 3, 4, 6 ->
+  fix_review; 5 -> cannot_reproduce. Run 7 (smoke) settled live to fix_review.
+- Decisions 38-42 logged: intake, A/B/C strategies, Jev never picks, settling, prompt
+  rules. Tests: 104 passed, 5 excluded.
+
+## 2026-11-27: triage
+
+- Linked-PR check (issue timeline): #5491 -> #5494 open, "fix(httptracing): write HAR
+  debug logs with owner-only 0600 permissions" (the same fix our run 4 found);
+  #5363 -> #5473 open (docs). GitHub's Development box was empty for both, and a
+  manual check missed #5473.
+- Path check: #5493 names internal/sftp/server.go, #5491 names internal/har/har.go;
+  neither exists at 3c7f64a.
+- Run 8, #5492: Claude built flyctl and ran `fly mcp volume destroy --verbose`; it
+  fails with "accepts 0 arg(s)" because there is no destroy subcommand, and --verbose
+  is a persistent root flag. No change, $0.101 -> cannot_reproduce.
+- Jev on #5492: broken 0.95, CLI 0.94, live infra 0.24, instructs an AI 0.13 ->
+  "reproduce". Wrong: Jev judges how a report reads, not the code.
+- #5491/#5492/#5493 were updated within one minute on Nov 18: one real bug (wrong
+  path, PR already open), two refuted with evidence for $0.18.
+- Tests: 118 passed, 5 excluded.
+
+## Nov 27: reproduction gate, part 1
+
+- `Atavachron.Repro`: R's diff may change only plain `_test.go` files (mode 100644; no renames, deletions, symlinks or binaries; under 32 KB) and must add exactly one `func TestXxx(t *testing.T)`.
+- V applies it to a freshly cleaned worker and runs `go test -count=1 -json -timeout 2m` three times. "Reproduced" only if all three fail through a t.Error/t.Fatal report. A pass, skip, hang, panic, build failure, flaky result or a diff that doesn't apply is "not reproduced". Go missing or a failed exec is an infra error (retried).
+- The diff and test name reach the shell only as arguments. Runs are split by a random boundary: it stops ordinary output faking extra runs, not a test written to cheat (same user; it could read the boundary from /proc). The human review is the real gate.
+- Trade-offs: V runs with Claude's environment (it has Go; the test already ran under it during R). Future: a minimal environment for V. The prompt and the diff travel as exec arguments: fine at a few KB, unproven near the 32 KB cap.
+- Both prompts now say to write files under t.TempDir(), so a test leaves nothing behind for the diff to pick up.
+
+## Nov 27: reproduction gate, part 2 (run lifecycle)
+
+- `Atavachron.Gate`: `start/2` creates a run in `reproducing` and queues R (Claude, reproduce prompt, $1). When R ends, `Repro.check_diff` must accept its diff; then V is queued and runs on the next freshly cleaned worker. Otherwise `cannot_reproduce`, with the reason.
+- When V ends: `repro_review` only if the verdict is "reproduced" and V's diff is byte for byte R's (the test changed nothing while it ran). Otherwise `cannot_reproduce`. R or V killed, timed out or failing on infrastructure: `failed`. `reject/1`: `cannot_reproduce`, "rejected by reviewer".
+- `cannot_reproduce` means R or V finished and the bug wasn't shown (including "no test was written"); `failed` means something stopped them (budget, kill, timeout, infrastructure).
+- The Recorder asks the Gate first after a final event; a run that isn't reproducing settles as before. V is queued at most once: `runs.repro` is filled by an update that only works while it's empty (`%{}` or NULL), and only that call queues V.
+- Trade-off: at boot, a reproducing run that can't move on fails, like attempting runs. If the harness dies between R and V, R's test is lost and the issue must be re-run. Future: re-queue V at boot.
+- Lesson: `runs.repro` already existed (a map, starting as `%{}`). A duplicate migration and a `nil` check both came from not reading `run.ex` first. Rule: read the schema before touching a table.

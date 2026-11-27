@@ -13,6 +13,7 @@ defmodule Atavachron.Harness do
   def init(_opts) do
     if Application.get_env(:atavachron, :start_harness, true) do
       close_orphans()
+      Atavachron.Runs.recover_after_restart()
 
       children = [
         Atavachron.Settings,
