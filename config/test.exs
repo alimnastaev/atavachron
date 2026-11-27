@@ -41,3 +41,6 @@ config :atavachron, start_harness: false
 config :atavachron, :anthropic_gateway_url, "https://gateway.test/anthropic"
 
 config :atavachron, :github_req_options, plug: {Req.Test, Atavachron.Issues}
+
+# Jev (TypeSafeAI) in tests: Req.Test stubs, never the gateway.
+config :atavachron, :jev_req_options, plug: {Req.Test, Atavachron.Jev}
