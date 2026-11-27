@@ -203,3 +203,10 @@
 - The Recorder asks the Gate first after a final event; a run that isn't reproducing settles as before. V is queued at most once: `runs.repro` is filled by an update that only works while it's empty (`%{}` or NULL), and only that call queues V.
 - Trade-off: at boot, a reproducing run that can't move on fails, like attempting runs. If the harness dies between R and V, R's test is lost and the issue must be re-run. Future: re-queue V at boot.
 - Lesson: `runs.repro` already existed (a map, starting as `%{}`). A duplicate migration and a `nil` check both came from not reading `run.ex` first. Rule: read the schema before touching a table.
+
+## Nov 27: reproduction gate, part 3 (dashboard)
+
+- The Run button is now "Reproduce": it starts the gate (`Gate.start/2`). `Runs.dry_run` stays in code, unused by the page.
+- New Runs section: each run's state in words ("writing a test", "verifying the test", "waiting for you", "cannot reproduce" with the reason); once a run has ended, its test and output are folded up underneath.
+- A run in `repro_review` shows a review card: test name and package, the failure text and the test diff, all escaped. Reject works; Approve arrives with the fix attempts (step 5).
+- Known gap: if the controller is down at the moment Reproduce is clicked, the run exists without R and stays `reproducing` until the next boot fails it. The button is disabled while the harness is down, so only a restart race hits this. Future: `Gate.start` marks the run failed when it can't queue R.

@@ -1,19 +1,22 @@
 defmodule AtavachronWeb.DashboardLive do
   @moduledoc """
-  The demo surface: workers, the concurrency slider, live attempts, chaos and
-  kill. Every action goes through the harness's own API (Settings, Admission,
-  Runs); the page only displays and asks. Attempt output and diffs are
-  untrusted text, so they are only ever shown escaped.
+  The demo surface: intake, runs and their review, workers, the concurrency
+  slider, live attempts, chaos and kill. Every action goes through the
+  harness's own API (Settings, Admission, Runs, Gate); the page only displays
+  and asks. Issue text, attempt output, tests and diffs are untrusted text, so
+  they are only ever shown escaped.
   """
   use AtavachronWeb, :live_view
 
   import Ecto.Query
 
-  alias Atavachron.{Admission, Issues, Repo, Runs, Settings, Triage}
-  alias Atavachron.Records.Attempt
+  alias Atavachron.{Admission, Gate, Issues, Repo, Runs, Settings, Triage}
+  alias Atavachron.Records.{Attempt, Run}
 
   @events_shown 30
   @attempts_shown 20
+  @runs_shown 10
+  @issues "https://github.com/superfly/flyctl/issues/"
   @down %{limit: nil, running: [], queued: [], workers: [], busy: []}
 
   @impl true
@@ -119,18 +122,33 @@ defmodule AtavachronWeb.DashboardLive do
       when is_binary(block),
       do: {:noreply, put_flash(socket, :error, block)}
 
+  # A run starts at the reproduction gate: Claude writes a failing test first.
   def handle_event("run_issue", _params, %{assigns: %{issue: issue}} = socket) do
-    {:ok, run} = Runs.dry_run(issue, checks: Triage.to_record(socket.assigns.triage))
+    {:ok, run} = Gate.start(issue, checks: Triage.to_record(socket.assigns.triage))
 
     {:noreply,
      socket
      |> assign(issue: nil, issue_ref: "")
-     |> info("Started run #{run.id}: one attempt on flyctl ##{issue.number}, capped at $1.")
+     |> info(
+       "Started run #{run.id}: Claude writes a test for flyctl ##{issue.number} first, capped at $1."
+     )
      |> refresh()}
   rescue
     Ecto.NoResultsError -> {:noreply, put_flash(socket, :error, "No worker is registered.")}
   catch
     :exit, _down -> {:noreply, put_flash(socket, :error, "The harness isn't running.")}
+  end
+
+  # A person decides on the gate's test. Only a run waiting for review moves.
+  def handle_event("reject", %{"run" => run}, socket) do
+    with {run_id, ""} <- Integer.parse(run),
+         {:ok, _state} <- Gate.reject(run_id) do
+      {:noreply,
+       socket |> info("Rejected the test: run #{run_id} ends as cannot reproduce.") |> refresh()}
+    else
+      _not_in_review ->
+        {:noreply, put_flash(socket, :error, "That run isn't waiting for review.")}
+    end
   end
 
   # Confirmations disappear after a few seconds; errors stay until closed.
@@ -160,7 +178,8 @@ defmodule AtavachronWeb.DashboardLive do
     assign(socket,
       snapshot: harness(&Admission.snapshot/0, @down),
       limit: harness(&Settings.limit/0, nil),
-      attempts: recent_attempts()
+      attempts: recent_attempts(),
+      runs: recent_runs()
     )
   end
 
@@ -179,6 +198,22 @@ defmodule AtavachronWeb.DashboardLive do
         preload: :worker
     )
   end
+
+  defp recent_runs, do: Repo.all(from r in Run, order_by: [desc: r.id], limit: @runs_shown)
+
+  defp issue_link(number), do: @issues <> Integer.to_string(number)
+
+  # Where a run is, in words. A reproducing run with a test on record is in V.
+  defp run_label(%{state: "reproducing", repro: %{"test" => _}}), do: "verifying the test"
+  defp run_label(%{state: "reproducing"}), do: "writing a test"
+  defp run_label(%{state: "repro_review"}), do: "waiting for you"
+  defp run_label(%{state: state}), do: String.replace(state, "_", " ")
+
+  defp run_class(state) when state in ~w(reproducing attempting judging), do: "badge-info"
+  defp run_class(state) when state in ~w(repro_review fix_review), do: "badge-warning"
+  defp run_class("pr_drafted"), do: "badge-success"
+  defp run_class("failed"), do: "badge-error"
+  defp run_class(_ended), do: "badge-ghost"
 
   defp cost(%{evidence: %{"fixer" => %{"cost_usd" => cost}}}) when is_number(cost),
     do: "$" <> :erlang.float_to_binary(cost / 1, decimals: 3)
@@ -212,7 +247,7 @@ defmodule AtavachronWeb.DashboardLive do
           <div>
             <h1 class="text-2xl font-semibold">Harness</h1>
             <p class="text-sm opacity-70">
-              An issue in, three sandboxed fixes, one winner on evidence.
+              An issue in, a test that proves the bug, three sandboxed fixes, one winner on evidence.
             </p>
           </div>
           <span :if={is_nil(@limit)} class="badge badge-error">harness down</span>
@@ -314,15 +349,88 @@ defmodule AtavachronWeb.DashboardLive do
                   class="btn btn-sm btn-primary"
                   disabled={is_nil(@limit) or not is_nil(@triage.block)}
                 >
-                  <.icon name="hero-play" class="size-4" /> Run one attempt
+                  <.icon name="hero-play" class="size-4" /> Reproduce
                   <span class="text-xs font-normal opacity-70">≤ $1</span>
                 </button>
                 <p class="text-xs opacity-70">
-                  One Claude attempt on worker-a. The diff appears under Recent attempts; nothing is posted anywhere.
+                  First, Claude writes one failing test on a sandboxed worker; code then runs it 3 times on a clean copy. You review the test before any fix. Nothing is posted anywhere.
                 </p>
               </div>
             </div>
           </div>
+        </section>
+
+        <section id="runs">
+          <h2 class="font-medium mb-2">Runs</h2>
+          <div
+            :for={run <- @runs}
+            id={"run-#{run.id}"}
+            class="border-b border-base-300 py-2 space-y-2"
+          >
+            <div class="flex flex-wrap items-center gap-3 text-sm">
+              <span class="font-mono">run {run.id}</span>
+              <a
+                :if={run.issue_number > 0}
+                href={issue_link(run.issue_number)}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="link font-mono"
+              >
+                #{run.issue_number}
+              </a>
+              <span class="truncate max-w-md">{run.issue_title}</span>
+              <span class={["badge badge-sm", run_class(run.state)]}>{run_label(run)}</span>
+              <span :if={run.error} class="text-xs opacity-80">{run.error}</span>
+            </div>
+
+            <div :if={run.state == "repro_review"} id={"review-#{run.id}"} class="card bg-base-200">
+              <div class="card-body gap-3 p-4">
+                <h3 class="font-semibold text-sm">Does this test show the bug in the issue?</h3>
+                <p class="text-xs opacity-80">
+                  Claude wrote <span class="font-mono">{run.repro["test"]}</span>
+                  in <span class="font-mono">{run.repro["package"]}</span>. Code applied it to a clean copy of flyctl and ran it 3 times: it failed on an assertion every time. Approve only if it checks what the issue reports.
+                </p>
+                <details open>
+                  <summary class="text-xs cursor-pointer opacity-70">
+                    The failure (untrusted text)
+                  </summary>
+                  <pre class="text-xs whitespace-pre-wrap bg-base-100 p-2 mt-1 max-h-60 overflow-y-auto">{run.repro["failure"]}</pre>
+                </details>
+                <details open>
+                  <summary class="text-xs cursor-pointer opacity-70">
+                    The test (untrusted text)
+                  </summary>
+                  <pre class="text-xs bg-base-100 p-2 mt-1 max-h-96 overflow-auto">{run.repro["diff"]}</pre>
+                </details>
+                <div class="flex flex-wrap items-center gap-3">
+                  <button class="btn btn-sm btn-primary" disabled>
+                    <.icon name="hero-check" class="size-4" /> Approve
+                  </button>
+                  <button
+                    phx-click="reject"
+                    phx-value-run={run.id}
+                    phx-disable-with="Rejecting..."
+                    class="btn btn-sm btn-outline btn-error"
+                  >
+                    <.icon name="hero-x-mark" class="size-4" /> Reject
+                  </button>
+                  <p class="text-xs opacity-70">
+                    Approve will start three fix attempts that must pass this test (next step). Reject ends the run as cannot reproduce.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <details
+              :if={run.state != "repro_review" and is_binary(run.repro["diff"])}
+              class="text-xs"
+            >
+              <summary class="cursor-pointer opacity-70">the test and its output</summary>
+              <pre :if={run.repro["failure"]} class="whitespace-pre-wrap mt-1">{run.repro["failure"]}</pre>
+              <pre class="bg-base-200 p-2 overflow-x-auto mt-1">{run.repro["diff"]}</pre>
+            </details>
+          </div>
+          <p :if={@runs == []} class="text-sm opacity-70">No runs yet.</p>
         </section>
 
         <section class="grid gap-4 md:grid-cols-3">

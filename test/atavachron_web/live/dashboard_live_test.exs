@@ -222,4 +222,65 @@ defmodule AtavachronWeb.DashboardLiveTest do
     assert run.triage["checks"]["prs"] == []
     Atavachron.Jev.forget()
   end
+
+  # The reproduction gate on the page.
+  defp run_in_review(repro) do
+    %Run{}
+    |> Run.changeset(%{
+      issue_number: 5491,
+      issue_title: "HAR files are world-readable",
+      issue_url: @url,
+      upstream_sha: "3c7f64a2740792d4bf5d30f91a8772ad22120c1f",
+      state: "repro_review"
+    })
+    |> Ecto.Changeset.put_change(:repro, repro)
+    |> Atavachron.Repo.insert!()
+  end
+
+  test "Reproduce starts the gate: Claude is asked for a test, not a fix", %{conn: conn} do
+    github_returns("Deploy hangs", "Deploy hangs on step 3.")
+    view = open_dashboard(conn)
+    render_submit(view, "preview_issue", %{"ref" => "5491"})
+    render_click(view, "run_issue", %{})
+
+    run = Atavachron.Repo.one!(from r in Run, order_by: [desc: r.id], limit: 1)
+    assert run.state == "reproducing"
+    assert run.triage["intake"]["prompt"] =~ "Add exactly one new Go test function"
+  end
+
+  test "a run in review shows its test and failure escaped, and Reject ends it", %{conn: conn} do
+    run =
+      run_in_review(%{
+        "test" => "TestHAR",
+        "package" => "internal/httptracing",
+        "diff" => ~s|+func TestHAR(t *testing.T) { t.Log("<script>alert(1)</script>") }|,
+        "failure" => "    har_test.go:9: mode = 644 <b>want 600</b>",
+        "verdict" => "reproduced"
+      })
+
+    view = open_dashboard(conn)
+    review = view |> element("#review-#{run.id}") |> render()
+
+    assert review =~ "TestHAR"
+    assert review =~ "&lt;script&gt;alert(1)&lt;/script&gt;"
+    refute review =~ "<script>alert(1)"
+    assert review =~ "&lt;b&gt;want 600&lt;/b&gt;"
+
+    assert render_click(view, "reject", %{"run" => Integer.to_string(run.id)}) =~
+             "Rejected the test"
+
+    assert %{state: "cannot_reproduce", error: "rejected by reviewer"} =
+             Atavachron.Repo.get!(Run, run.id)
+
+    refute has_element?(view, "#review-#{run.id}")
+  end
+
+  test "Reject only moves a run that is waiting for review", %{conn: conn} do
+    {:ok, view, _html} = live(conn, ~p"/")
+
+    for run <- ["1; drop", "999"] do
+      assert render_click(view, "reject", %{"run" => run}) =~
+               "That run isn&#39;t waiting for review."
+    end
+  end
 end
