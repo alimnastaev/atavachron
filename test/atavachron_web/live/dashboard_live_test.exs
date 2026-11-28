@@ -388,12 +388,95 @@ defmodule AtavachronWeb.DashboardLiveTest do
     {:ok, view, _html} = live(conn, ~p"/")
     card = view |> element("#choose-#{run.id}") |> render()
 
-    assert card =~ "root cause · approved test passes 3/3"
+    assert card =~ "B · root cause"
+    assert card =~ "approved test passes 3/3 · package tests pass"
+    refute card =~ "root cause · approved test"
+    refute card =~ "max-h"
+    refute card =~ "overflow"
     assert card =~ "&lt;b&gt;flag never read&lt;/b&gt;"
     assert has_element?(view, ~s(button[phx-click="choose"][phx-value-label="B"]))
     refute has_element?(view, ~s(button[phx-click="choose"][phx-value-label="C"]))
 
     assert render_click(view, "choose", %{"run" => Integer.to_string(run.id), "label" => "B"}) =~
              "nothing was replayed"
+  end
+
+  # Step 7 on the page: the PR's exact text before the click, its link after.
+  @pr "https://github.com/alimnastaev/flyctl/pull/1"
+  @draft_test_diff "diff --git a/cmd/x_test.go b/cmd/x_test.go\n+func TestX(t *testing.T) {}\n"
+  @draft_fix_diff "diff --git a/cmd/x.go b/cmd/x.go\n+// fixed\n"
+
+  defp run_ready_to_draft do
+    run =
+      run_in_review(%{"test" => "TestX", "package" => "cmd", "diff" => @draft_test_diff})
+      |> Ecto.Changeset.change(
+        state: "fix_review",
+        winner_label: "B",
+        issue_number: 3577,
+        issue_title: "flyctl ssh sftp shell -C not working"
+      )
+      |> Atavachron.Repo.update!()
+
+    worker = Atavachron.Workers.get!("atavachron-worker-a")
+    now = DateTime.utc_now()
+
+    checks = %{
+      "approved_test" => %{"result" => "passes"},
+      "package_tests" => %{"result" => "passes"},
+      "test_untouched" => true
+    }
+
+    for {label, strategy, summary} <- [
+          {"B", "root cause", "Cause: <b>not bold</b>"},
+          {"W", "replay of B", nil}
+        ] do
+      %Atavachron.Records.Attempt{}
+      |> Atavachron.Records.Attempt.changeset(%{
+        run_id: run.id,
+        worker_id: worker.id,
+        label: label,
+        try_number: 1,
+        state: "finished",
+        started_at: now,
+        finished_at: now,
+        diff: @draft_fix_diff,
+        output_tail: summary,
+        evidence: %{"strategy" => strategy, "checks" => checks}
+      })
+      |> Atavachron.Repo.insert!()
+    end
+
+    run
+  end
+
+  test "a run whose fix passed its clean replay shows the PR's exact text before Draft PR",
+       %{conn: conn} do
+    run = run_ready_to_draft()
+    {:ok, view, _html} = live(conn, ~p"/")
+    card = view |> element("#draft-#{run.id}") |> render()
+
+    assert card =~ "Fix flyctl issue 3577: flyctl ssh sftp shell -C not working"
+    assert card =~ "superfly/flyctl#3577"
+    assert card =~ "atavachron/run-#{run.id}-issue-3577"
+    assert card =~ "&lt;b&gt;not bold&lt;/b&gt;"
+    assert has_element?(view, ~s(button[phx-click="draft_pr"][phx-value-run="#{run.id}"]))
+  end
+
+  @tag :capture_log
+  test "Draft PR on a run that isn't waiting says why; a drafted run links to its PR",
+       %{conn: conn} do
+    {:ok, view, _html} = live(conn, ~p"/")
+    render_click(view, "draft_pr", %{"run" => "999999"})
+    assert render_async(view) =~ "No draft PR: this run isn&#39;t waiting for a draft PR."
+
+    drafted =
+      run_ready_to_draft()
+      |> Ecto.Changeset.change(state: "pr_drafted", pr_url: @pr)
+      |> Atavachron.Repo.update!()
+
+    {:ok, view, html} = live(conn, ~p"/")
+    assert html =~ ~s(href="#{@pr}")
+    assert html =~ "draft PR opened"
+    refute has_element?(view, "#draft-#{drafted.id}")
   end
 end

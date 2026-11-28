@@ -9,8 +9,10 @@ defmodule AtavachronWeb.DashboardLive do
   use AtavachronWeb, :live_view
 
   import Ecto.Query
+  import AtavachronWeb.CodeView
+  import AtavachronWeb.Prose
 
-  alias Atavachron.{Admission, Gate, Issues, Repo, Runs, Settings, Triage}
+  alias Atavachron.{Admission, Draft, Gate, Issues, Repo, Runs, Settings, Triage}
   alias Atavachron.Records.{Attempt, Run}
 
   @events_shown 30
@@ -31,7 +33,8 @@ defmodule AtavachronWeb.DashboardLive do
        events: [],
        issue_ref: "",
        issue: nil,
-       intake_error: nil
+       intake_error: nil,
+       drafting: nil
      )
      |> refresh()}
   end
@@ -224,6 +227,50 @@ defmodule AtavachronWeb.DashboardLive do
     end
   end
 
+  # A person drafts the PR after reading its exact text on the page. It runs as
+  # a task: GitHub takes a few seconds, and the page keeps updating meanwhile.
+  # One at a time; trying again is safe (Atavachron.Draft reuses what exists).
+  def handle_event("draft_pr", %{"run" => run}, %{assigns: %{drafting: nil}} = socket) do
+    case Integer.parse(run) do
+      {run_id, ""} ->
+        {:noreply,
+         socket
+         |> assign(drafting: run_id)
+         |> start_async(:draft, fn -> Draft.draft(run_id) end)}
+
+      _invalid ->
+        {:noreply, put_flash(socket, :error, "That run isn't waiting for a draft PR.")}
+    end
+  end
+
+  def handle_event("draft_pr", _params, socket),
+    do: {:noreply, put_flash(socket, :error, "A draft PR is already being made. Wait for it.")}
+
+  @impl true
+  def handle_async(:draft, {:ok, {:ok, _url}}, socket) do
+    {:noreply,
+     socket
+     |> assign(drafting: nil)
+     |> info("Draft PR opened in alimnastaev/flyctl. Its link is on the run.")
+     |> refresh()}
+  end
+
+  def handle_async(:draft, {:ok, {:error, reason}}, socket) do
+    {:noreply,
+     socket
+     |> assign(drafting: nil)
+     |> put_flash(:error, "No draft PR: " <> Draft.describe(reason) <> ".")
+     |> refresh()}
+  end
+
+  def handle_async(:draft, {:exit, _reason}, socket) do
+    {:noreply,
+     socket
+     |> assign(drafting: nil)
+     |> put_flash(:error, "Drafting the PR stopped unexpectedly. Trying again is safe.")
+     |> refresh()}
+  end
+
   # Confirmations disappear after a few seconds; errors stay until closed.
   @info_ms 4_000
 
@@ -248,11 +295,14 @@ defmodule AtavachronWeb.DashboardLive do
     do: "Intake refused this issue: #{String.replace(Atom.to_string(reason), "_", " ")}."
 
   defp refresh(socket) do
+    runs = recent_runs()
+
     assign(socket,
       snapshot: harness(&Admission.snapshot/0, @down),
       limit: harness(&Settings.limit/0, nil),
       attempts: recent_attempts(),
-      runs: recent_runs(),
+      runs: runs,
+      drafts: drafts(runs),
       choosing: choosing()
     )
   end
@@ -274,6 +324,10 @@ defmodule AtavachronWeb.DashboardLive do
   end
 
   defp recent_runs, do: Repo.all(from r in Run, order_by: [desc: r.id], limit: @runs_shown)
+
+  # What Draft PR would send, for each run waiting for it, shown before anyone clicks.
+  defp drafts(runs),
+    do: for(r <- runs, r.state == "fix_review", into: %{}, do: {r.id, Draft.plan(r.id)})
 
   # Runs waiting for a person to choose a fix, each with its latest A, B and C.
   defp choosing do
@@ -335,6 +389,7 @@ defmodule AtavachronWeb.DashboardLive do
   defp run_label(%{state: "judging", winner_label: w}) when is_binary(w), do: "replaying #{w}"
   defp run_label(%{state: "judging"}), do: "choose a fix"
   defp run_label(%{state: "fix_review", winner_label: w}), do: "fix chosen: #{w}"
+  defp run_label(%{state: "pr_drafted"}), do: "draft PR opened"
   defp run_label(%{state: state}), do: String.replace(state, "_", " ")
 
   defp run_class(state) when state in ~w(reproducing attempting judging), do: "badge-info"
@@ -373,6 +428,17 @@ defmodule AtavachronWeb.DashboardLive do
   end
 
   defp checks_line(_attempt), do: nil
+
+  # The same line without the approach, for cards that already name it.
+  defp fix_checks(fix) do
+    case {checks_line(fix), fix.evidence["strategy"]} do
+      {line, strategy} when is_binary(line) and is_binary(strategy) ->
+        String.replace_prefix(line, strategy <> " · ", "")
+
+      {line, _no_strategy} ->
+        line
+    end
+  end
 
   defp cost(%{evidence: %{"fixer" => %{"cost_usd" => cost}}}) when is_number(cost),
     do: "$" <> :erlang.float_to_binary(cost / 1, decimals: 3)
@@ -461,7 +527,7 @@ defmodule AtavachronWeb.DashboardLive do
                 </summary>
                 <pre
                   id="issue-body"
-                  class="text-xs whitespace-pre-wrap bg-base-100 p-2 mt-1 max-h-80 overflow-y-auto"
+                  class="text-xs whitespace-pre-wrap bg-base-100 p-2 mt-1"
                 >{@issue.body}</pre>
               </details>
               <div id="triage" class="text-xs space-y-1">
@@ -521,48 +587,48 @@ defmodule AtavachronWeb.DashboardLive do
 
         <section :if={@choosing != []} id="choose" class="space-y-4">
           <div :for={{run, fixes} <- @choosing} id={"choose-#{run.id}"} class="card bg-base-200">
-            <div class="card-body gap-3 p-5">
+            <div class="card-body gap-4 p-5">
               <h2 class="card-title text-base">
                 Choose a fix for run {run.id} · #{run.issue_number} {run.issue_title}
               </h2>
               <p class="text-xs opacity-80">
                 Each fix was checked by code on the worker where it was written. Choosing one replays only its changes to non-test .go files on a clean worker, on top of the approved test, with the same checks, before it can become a PR. Passing the checks doesn't make two fixes equal: read the summaries and diffs.
               </p>
-              <div class="grid gap-3 lg:grid-cols-3">
-                <div
-                  :for={{label, fix} <- fixes}
-                  id={"fix-#{run.id}-#{label}"}
-                  class="card bg-base-100"
-                >
-                  <div class="card-body gap-2 p-4">
-                    <h3 class="font-semibold text-sm flex items-center justify-between gap-2">
-                      <span>{label} · {fix.evidence["strategy"]}</span>
-                      <span class="font-mono text-xs opacity-70">{diff_stats(fix.diff)} · {cost(fix)}</span>
-                    </h3>
-                    <p class={[
+              <div
+                :for={{label, fix} <- fixes}
+                id={"fix-#{run.id}-#{label}"}
+                class="card bg-base-100"
+              >
+                <div class="card-body gap-3 p-4">
+                  <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <h3 class="font-semibold">{label} · {fix.evidence["strategy"]}</h3>
+                    <span class="font-mono text-xs opacity-70">
+                      {diff_stats(fix.diff)} · {cost(fix)}
+                    </span>
+                    <span class={[
                       "text-xs",
                       if(Runs.qualifies?(fix), do: "text-success", else: "text-warning")
                     ]}>
-                      {checks_line(fix) || fix.error || fix.state}
-                    </p>
-                    <pre class="text-xs whitespace-pre-wrap max-h-72 overflow-y-auto">{fix.output_tail}</pre>
-                    <details :if={fix.diff}>
-                      <summary class="text-xs cursor-pointer opacity-70">the diff</summary>
-                      <pre class="text-xs bg-base-200 p-2 overflow-x-auto mt-1">{fix.diff}</pre>
-                    </details>
-                    <p :if={stripped_note(fix)} class="text-xs opacity-70">{stripped_note(fix)}</p>
+                      {fix_checks(fix) || fix.error || fix.state}
+                    </span>
                     <button
                       :if={Runs.qualifies?(fix)}
                       phx-click="choose"
                       phx-value-run={run.id}
                       phx-value-label={label}
                       phx-disable-with="Choosing..."
-                      class="btn btn-sm btn-primary"
+                      class="btn btn-sm btn-primary ml-auto"
                       disabled={is_nil(@limit)}
                     >
                       Choose {label}
                     </button>
                   </div>
+                  <.prose text={fix.output_tail} />
+                  <p :if={stripped_note(fix)} class="text-xs opacity-70">{stripped_note(fix)}</p>
+                  <details :if={fix.diff} open>
+                    <summary class="text-xs cursor-pointer opacity-70">the diff</summary>
+                    <.diff text={fix.diff} />
+                  </details>
                 </div>
               </div>
             </div>
@@ -589,6 +655,15 @@ defmodule AtavachronWeb.DashboardLive do
               </a>
               <span class="truncate max-w-md">{run.issue_title}</span>
               <span class={["badge badge-sm", run_class(run.state)]}>{run_label(run)}</span>
+              <a
+                :if={run.pr_url}
+                href={run.pr_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="link text-xs"
+              >
+                the draft PR
+              </a>
               <span :if={run.error} class="text-xs opacity-80">{run.error}</span>
             </div>
 
@@ -603,13 +678,13 @@ defmodule AtavachronWeb.DashboardLive do
                   <summary class="text-xs cursor-pointer opacity-70">
                     The failure (untrusted text)
                   </summary>
-                  <pre class="text-xs whitespace-pre-wrap bg-base-100 p-2 mt-1 max-h-60 overflow-y-auto">{run.repro["failure"]}</pre>
+                  <pre class="text-xs whitespace-pre-wrap bg-base-100 p-2 mt-1">{run.repro["failure"]}</pre>
                 </details>
                 <details open>
                   <summary class="text-xs cursor-pointer opacity-70">
                     The test (untrusted text)
                   </summary>
-                  <pre class="text-xs bg-base-100 p-2 mt-1 max-h-96 overflow-auto">{run.repro["diff"]}</pre>
+                  <.diff text={run.repro["diff"]} />
                 </details>
                 <div class="flex flex-wrap items-center gap-3">
                   <button
@@ -637,13 +712,58 @@ defmodule AtavachronWeb.DashboardLive do
               </div>
             </div>
 
+            <div :if={run.state == "fix_review"} id={"draft-#{run.id}"} class="card bg-base-200">
+              <div class="card-body gap-3 p-4">
+                <%= case @drafts[run.id] do %>
+                  <% {:ok, plan} -> %>
+                    <h3 class="font-semibold text-sm">Draft a pull request in your fork?</h3>
+                    <p class="text-xs opacity-80">
+                      Fix {run.winner_label} passed its replay on a clean worker. Draft PR checks the bug report for pull requests again, rebuilds the files below from flyctl's originals (checked against git's hashes) and opens a draft pull request in alimnastaev/flyctl only, from {plan.branch} into {plan.base_branch}. Nothing is posted to superfly/flyctl.
+                    </p>
+                    <p class="text-sm"><span class="opacity-70">Title:</span> {plan.title}</p>
+                    <details open>
+                      <summary class="text-xs cursor-pointer opacity-70">
+                        The pull request's text, exactly as it will be sent
+                      </summary>
+                      <pre class="text-xs whitespace-pre-wrap bg-base-100 p-2 mt-1">{plan.body}</pre>
+                    </details>
+                    <details>
+                      <summary class="text-xs cursor-pointer opacity-70">
+                        The change: the approved test, then fix {run.winner_label}'s code
+                      </summary>
+                      <.diff text={plan.test_diff} />
+                      <.diff text={plan.code_diff} />
+                    </details>
+                    <div class="flex flex-wrap items-center gap-3">
+                      <button
+                        phx-click="draft_pr"
+                        phx-value-run={run.id}
+                        class="btn btn-sm btn-primary"
+                        disabled={not is_nil(@drafting)}
+                      >
+                        <.icon name="hero-arrow-up-tray" class="size-4" />
+                        {if @drafting == run.id, do: "Drafting...", else: "Draft PR"}
+                      </button>
+                      <p class="text-xs opacity-70">
+                        Takes a few seconds. Trying again is safe: a branch or pull request that already holds this exact change is reused, never duplicated.
+                      </p>
+                    </div>
+                  <% {:error, reason} -> %>
+                    <p class="text-xs text-error font-medium">
+                      Can't draft a pull request: {Draft.describe(reason)}.
+                    </p>
+                  <% _none -> %>
+                <% end %>
+              </div>
+            </div>
+
             <details
               :if={run.state != "repro_review" and is_binary(run.repro["diff"])}
               class="text-xs"
             >
               <summary class="cursor-pointer opacity-70">the test and its output</summary>
               <pre :if={run.repro["failure"]} class="whitespace-pre-wrap mt-1">{run.repro["failure"]}</pre>
-              <pre class="bg-base-200 p-2 overflow-x-auto mt-1">{run.repro["diff"]}</pre>
+              <.diff text={run.repro["diff"]} />
             </details>
           </div>
           <p :if={@runs == []} class="text-sm opacity-70">No runs yet.</p>
@@ -840,7 +960,7 @@ defmodule AtavachronWeb.DashboardLive do
             <details :if={a.diff || a.output_tail} class="mt-1">
               <summary class="text-xs cursor-pointer opacity-70">output and diff</summary>
               <pre :if={a.output_tail} class="text-xs whitespace-pre-wrap mt-1">{a.output_tail}</pre>
-              <pre :if={a.diff} class="text-xs bg-base-200 p-2 overflow-x-auto mt-1">{a.diff}</pre>
+              <.diff text={a.diff} />
             </details>
           </div>
           <p :if={@attempts == []} class="text-sm opacity-70">No attempts yet.</p>

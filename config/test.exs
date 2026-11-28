@@ -44,3 +44,6 @@ config :atavachron, :github_req_options, plug: {Req.Test, Atavachron.Issues}
 
 # Jev (TypeSafeAI) in tests: Req.Test stubs, never the gateway.
 config :atavachron, :jev_req_options, plug: {Req.Test, Atavachron.Jev}
+
+# The fork (github-fork connector) in tests: Req.Test stubs, never the gateway.
+config :atavachron, :fork_req_options, plug: {Req.Test, Atavachron.Fork}
