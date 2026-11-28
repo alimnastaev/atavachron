@@ -115,7 +115,7 @@ defmodule Atavachron.Runs do
     with %Run{state: "attempting"} = run <- Repo.get(Run, run_id),
          [] <- pending,
          {:ok, latest} <- latest_attempts(run) do
-      {state, error} = outcome(latest)
+      {state, error} = outcome(latest, run)
       move(run_id, state, error)
     else
       [_ | _] -> :pending
@@ -163,6 +163,44 @@ defmodule Atavachron.Runs do
       :incomplete
     end
   end
+
+  @doc """
+  Whether a fix attempt on a gate run passes the checks: it finished with a
+  change, the approved test passes in all 3 runs, and the test is untouched.
+  The package's own tests are for the judge to compare, not a gate here.
+  """
+  def qualifies?(%Attempt{state: "finished", diff: diff, evidence: %{"checks" => checks}})
+      when diff not in [nil, ""] do
+    match?(%{"approved_test" => %{"result" => "passes"}, "test_untouched" => true}, checks)
+  end
+
+  def qualifies?(_attempt), do: false
+
+  # A gate run: some fix must pass the checks on the approved test.
+  defp outcome(attempts, %Run{repro: %{"test" => _}}) do
+    if Enum.any?(attempts, &qualifies?/1),
+      do: {"judging", nil},
+      else: {"failed", "no fix passed the checks (#{fix_summary(attempts)})"}
+  end
+
+  defp outcome(attempts, _run), do: outcome(attempts)
+
+  defp fix_summary(attempts) do
+    attempts |> Enum.sort_by(& &1.label) |> Enum.map_join(", ", &fix_verdict/1)
+  end
+
+  defp fix_verdict(%Attempt{label: label, state: "finished"} = attempt) do
+    checks = Map.get(attempt.evidence || %{}, "checks") || %{}
+
+    cond do
+      attempt.diff in [nil, ""] -> "#{label}: no change"
+      checks["test_untouched"] == false -> "#{label}: edited the test"
+      get_in(checks, ["approved_test", "result"]) != "passes" -> "#{label}: test still fails"
+      true -> "#{label}: passed"
+    end
+  end
+
+  defp fix_verdict(%Attempt{label: label, state: state}), do: "#{label} #{state}"
 
   defp outcome(attempts) do
     finished = Enum.filter(attempts, &(&1.state == "finished"))
