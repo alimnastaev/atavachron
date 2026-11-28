@@ -283,4 +283,117 @@ defmodule AtavachronWeb.DashboardLiveTest do
                "That run isn&#39;t waiting for review."
     end
   end
+
+  # Step 5 on the page: Approve, and what each fix's checks found.
+  test "Approve with the harness down queues nothing; the test still waits for review",
+       %{conn: conn} do
+    issue = %Atavachron.Issues{
+      number: 3577,
+      title: "sftp shell -C",
+      body: "-C is ignored",
+      url: @url,
+      sha256: "s"
+    }
+
+    prompt = Atavachron.Prompts.reproduce(issue, "3c7f64a2740792d4bf5d30f91a8772ad22120c1f")
+
+    run =
+      run_in_review(%{
+        "test" => "TestX",
+        "package" => "internal/command/ssh",
+        "diff" => "diff --git a/internal/command/ssh/x_test.go b/internal/command/ssh/x_test.go\n"
+      })
+      |> Ecto.Changeset.change(triage: %{"intake" => %{"prompt" => prompt}})
+      |> Atavachron.Repo.update!()
+
+    {:ok, view, _html} = live(conn, ~p"/")
+
+    assert render_click(view, "approve", %{"run" => Integer.to_string(run.id)}) =~
+             "nothing was queued"
+
+    assert %{state: "repro_review"} = Atavachron.Repo.get!(Run, run.id)
+  end
+
+  test "a fix attempt shows its approach and what the checks found", %{conn: conn} do
+    run = run_in_review(%{"test" => "TestX", "package" => "p", "diff" => "d"})
+    worker = Atavachron.Workers.get!("atavachron-worker-a")
+    now = DateTime.utc_now()
+
+    %Atavachron.Records.Attempt{}
+    |> Atavachron.Records.Attempt.changeset(%{
+      run_id: run.id,
+      worker_id: worker.id,
+      label: "B",
+      try_number: 1,
+      state: "finished",
+      started_at: now,
+      finished_at: now,
+      diff: "diff --git a/x.go b/x.go\n",
+      evidence: %{
+        "strategy" => "root cause",
+        "checks" => %{
+          "approved_test" => %{"result" => "passes"},
+          "package_tests" => %{"result" => "fails", "failing" => ["TestOther"]},
+          "test_untouched" => true
+        }
+      }
+    })
+    |> Atavachron.Repo.insert!()
+
+    {:ok, _view, html} = live(conn, ~p"/")
+    assert html =~ "root cause · approved test passes 3/3 · package tests fail: TestOther"
+  end
+
+  test "choose a fix: each fix shows its approach and checks; Choose only on fixes that passed",
+       %{conn: conn} do
+    run =
+      run_in_review(%{"test" => "TestX", "package" => "p", "diff" => "d"})
+      |> Ecto.Changeset.change(state: "judging")
+      |> Atavachron.Repo.update!()
+
+    worker = Atavachron.Workers.get!("atavachron-worker-a")
+    now = DateTime.utc_now()
+
+    passes = %{
+      "strategy" => "root cause",
+      "checks" => %{
+        "approved_test" => %{"result" => "passes"},
+        "package_tests" => %{"result" => "passes"},
+        "test_untouched" => true
+      }
+    }
+
+    fails =
+      passes
+      |> put_in(["checks", "approved_test"], %{"result" => "fails"})
+      |> Map.put("strategy", "two hypotheses")
+
+    for {label, evidence} <- [{"B", passes}, {"C", fails}] do
+      %Atavachron.Records.Attempt{}
+      |> Atavachron.Records.Attempt.changeset(%{
+        run_id: run.id,
+        worker_id: worker.id,
+        label: label,
+        try_number: 1,
+        state: "finished",
+        started_at: now,
+        finished_at: now,
+        diff: "diff --git a/x.go b/x.go\n+new\n",
+        output_tail: "Cause: <b>flag never read</b>",
+        evidence: evidence
+      })
+      |> Atavachron.Repo.insert!()
+    end
+
+    {:ok, view, _html} = live(conn, ~p"/")
+    card = view |> element("#choose-#{run.id}") |> render()
+
+    assert card =~ "root cause · approved test passes 3/3"
+    assert card =~ "&lt;b&gt;flag never read&lt;/b&gt;"
+    assert has_element?(view, ~s(button[phx-click="choose"][phx-value-label="B"]))
+    refute has_element?(view, ~s(button[phx-click="choose"][phx-value-label="C"]))
+
+    assert render_click(view, "choose", %{"run" => Integer.to_string(run.id), "label" => "B"}) =~
+             "nothing was replayed"
+  end
 end

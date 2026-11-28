@@ -237,4 +237,135 @@ defmodule Atavachron.ReproTest do
     refute prompt =~ "Make the smallest change"
     assert Prompts.fix(issue, @sha) =~ "t.TempDir()"
   end
+
+  # Test rule A (run 10): a reproduction test must call flyctl code.
+  test "refuses a test that reads flyctl's source" do
+    reads = String.replace(@one_test, ~s(+import "testing"), ~s(+import "go/parser"))
+
+    assert Repro.check_diff(reads) ==
+             {:error, "the test reads flyctl's source instead of calling its code"}
+  end
+
+  test "after a fix, the approved test must pass in all 3 runs" do
+    passes = run(1, "pass") <> run(2, "pass") <> run(3, "pass")
+
+    assert {:ok, %{"result" => "passes", "failure" => nil}} =
+             Repro.after_fix(0, passes, @test, @b)
+
+    once = run(1, "pass") <> run(2, "fail") <> run(3, "pass")
+
+    assert {:ok,
+            %{
+              "result" => "fails",
+              "runs" => ["passed", "assertion_failure", "passed"],
+              "failure" => failure
+            }} = Repro.after_fix(0, once, @test, @b)
+
+    assert failure =~ "want 600"
+    assert Repro.after_fix(91, "", @test, @b) == {:error, "go isn't on PATH in the sandbox"}
+    assert Repro.after_fix(2, "", @test, @b) == {:error, "rerun exited 2"}
+  end
+
+  test "the package's tests: go's exit code decides, and failing tests are named" do
+    assert Repro.suite(0, "") == {:ok, %{"result" => "passes", "failing" => []}}
+
+    failed =
+      json(%{"Action" => "fail", "Test" => "TestOther"}) <> "\n" <> json(%{"Action" => "fail"})
+
+    assert Repro.suite(1, failed) == {:ok, %{"result" => "fails", "failing" => ["TestOther"]}}
+
+    broken = json(%{"Action" => "build-fail", "ImportPath" => "x"})
+    assert {:ok, %{"result" => "build_failed"}} = Repro.suite(1, broken)
+    assert Repro.suite(91, "") == {:error, "go isn't on PATH in the sandbox"}
+  end
+
+  test "the commands around a fix are fixed scripts; their inputs are arguments" do
+    {:ok, repro} = Repro.check_diff(@one_test)
+
+    assert ["/bin/sh", "-c", "# atavachron apply test" <> _, "apply", @one_test] =
+             Repro.apply_argv(repro)
+
+    assert [
+             "/bin/sh",
+             "-c",
+             "# atavachron rerun" <> _,
+             "rerun",
+             @test,
+             "internal/httptracing",
+             @b
+           ] =
+             Repro.rerun_argv(repro, @b)
+
+    assert ["/bin/sh", "-c", "# atavachron suite" <> _, "suite", "internal/httptracing"] =
+             Repro.suite_argv("internal/httptracing")
+
+    assert Repro.changed_paths(@one_test) == ["internal/httptracing/har_test.go"]
+    assert Repro.changed_paths(nil) == []
+  end
+
+  test "the reproduce prompt says to call flyctl code, and when to stop instead" do
+    issue = %Issues{number: 1, title: "t", body: "b", url: "u", sha256: "s"}
+    prompt = Prompts.reproduce(issue, @sha)
+
+    assert prompt =~ "never read, parse or search flyctl's source"
+    assert prompt =~ "live service"
+  end
+
+  test "fixes get the bug report exactly as reviewed, the approved test, and one approach" do
+    issue = %Issues{
+      number: 3577,
+      title: "sftp shell -C",
+      body: "BODY LINE\n-C is ignored\n",
+      url: "u",
+      sha256: "s"
+    }
+
+    assert {:ok, text} = Prompts.reviewed_text(Prompts.reproduce(issue, @sha))
+    assert text == "Issue #3577: sftp shell -C\n\nBODY LINE\n-C is ignored\n"
+
+    target = %{
+      test: "TestSFTPShellRunsCommand",
+      package: "internal/command/ssh",
+      files: ["internal/command/ssh/sftp_test.go"]
+    }
+
+    fix = Prompts.fix_against_test(text, @sha, target, :root_cause)
+
+    assert fix =~ "BODY LINE"
+    assert fix =~ "TestSFTPShellRunsCommand in ./internal/command/ssh"
+    assert fix =~ "Fix the root cause"
+    assert fix =~ "Don't change, rename, skip or delete it"
+    refute fix =~ "Make the smallest change"
+    assert Prompts.reviewed_text("no bug report here") == :error
+  end
+
+  test "a replay and a PR carry only a fix's changes to non-test .go files" do
+    code =
+      "diff --git a/internal/command/ssh/sftp.go b/internal/command/ssh/sftp.go\n--- a/internal/command/ssh/sftp.go\n+++ b/internal/command/ssh/sftp.go\n@@ -1 +1 @@\n-old\n+new\n"
+
+    test =
+      "diff --git a/internal/command/ssh/sftp_extra_test.go b/internal/command/ssh/sftp_extra_test.go\nnew file mode 100644\n--- /dev/null\n+++ b/internal/command/ssh/sftp_extra_test.go\n@@ -0,0 +1 @@\n+package ssh\n"
+
+    mod =
+      "diff --git a/go.mod b/go.mod\n--- a/go.mod\n+++ b/go.mod\n@@ -1 +1 @@\n-go 1.24\n+go 1.25\n"
+
+    data =
+      "diff --git a/internal/command/ssh/testdata/x.go b/internal/command/ssh/testdata/x.go\nnew file mode 100644\n--- /dev/null\n+++ b/internal/command/ssh/testdata/x.go\n@@ -0,0 +1 @@\n+package x\n"
+
+    diff = test <> code <> mod <> data
+
+    assert Repro.code_only(diff) == code
+
+    assert Repro.stripped(diff) == [
+             "internal/command/ssh/sftp_extra_test.go",
+             "go.mod",
+             "internal/command/ssh/testdata/x.go"
+           ]
+
+    assert Repro.code_only(test) == ""
+    assert Repro.code_only(nil) == ""
+
+    assert ["/bin/sh", "-c", "# atavachron replay" <> _, "replay", ^code] =
+             Repro.replay_argv(code)
+  end
 end

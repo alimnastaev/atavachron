@@ -3,8 +3,8 @@ defmodule AtavachronWeb.DashboardLive do
   The demo surface: intake, runs and their review, workers, the concurrency
   slider, live attempts, chaos and kill. Every action goes through the
   harness's own API (Settings, Admission, Runs, Gate); the page only displays
-  and asks. Issue text, attempt output, tests and diffs are untrusted text, so
-  they are only ever shown escaped.
+  and asks. Bug-report text, attempt output, tests and diffs are untrusted
+  text, so they are only ever shown escaped.
   """
   use AtavachronWeb, :live_view
 
@@ -80,7 +80,7 @@ defmodule AtavachronWeb.DashboardLive do
 
   def handle_event("kill", %{"run" => run, "label" => label}, socket) do
     with {run_id, ""} <- Integer.parse(run),
-         true <- label in ~w(A B C R V),
+         true <- label in ~w(A B C R V W),
          :ok <- Admission.kill({run_id, label}) do
       {:noreply, info(socket, "Killed attempt #{label} of run #{run_id}.")}
     else
@@ -100,9 +100,10 @@ defmodule AtavachronWeb.DashboardLive do
     :exit, _down -> {:noreply, put_flash(socket, :error, "The harness isn't running.")}
   end
 
-  # Intake: what the browser sends only picks which flyctl issue to fetch. The
-  # issue a person previewed lives in the assigns, on the server, and the run
-  # takes exactly that, never anything from the browser and never a re-fetch.
+  # Intake: what the browser sends only picks which flyctl bug report to fetch.
+  # The bug report a person previewed lives in the assigns, on the server, and
+  # the run takes exactly that, never anything from the browser and never a
+  # re-fetch.
   def handle_event("preview_issue", %{"ref" => ref}, socket) do
     socket = assign(socket, issue_ref: String.slice(ref, 0, 200))
 
@@ -140,6 +141,44 @@ defmodule AtavachronWeb.DashboardLive do
   end
 
   # A person decides on the gate's test. Only a run waiting for review moves.
+  def handle_event("approve", %{"run" => run}, socket) do
+    with {run_id, ""} <- Integer.parse(run),
+         {:ok, _state} <- Gate.approve(run_id) do
+      {:noreply,
+       socket
+       |> info("Approved the test: run #{run_id} queued fixes A, B and C, at most $1 each.")
+       |> refresh()}
+    else
+      {:error, :not_queued} ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "The harness isn't running, so nothing was queued. The test is still waiting for review."
+         )}
+
+      {:error, :no_bug_report_text} ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "This run has no stored bug report text, so it can't be fixed."
+         )}
+
+      {:error, :no_approved_test} ->
+        {:noreply, put_flash(socket, :error, "This run has no approved test on record.")}
+
+      {:error, :partly_queued} ->
+        {:noreply,
+         socket
+         |> put_flash(:error, "Only some fix attempts could be queued, so the run was stopped.")
+         |> refresh()}
+
+      _not_in_review ->
+        {:noreply, put_flash(socket, :error, "That run isn't waiting for review.")}
+    end
+  end
+
   def handle_event("reject", %{"run" => run}, socket) do
     with {run_id, ""} <- Integer.parse(run),
          {:ok, _state} <- Gate.reject(run_id) do
@@ -148,6 +187,40 @@ defmodule AtavachronWeb.DashboardLive do
     else
       _not_in_review ->
         {:noreply, put_flash(socket, :error, "That run isn't waiting for review.")}
+    end
+  end
+
+  # A person chooses the winning fix; it is replayed on a clean worker first.
+  def handle_event("choose", %{"run" => run, "label" => label}, socket) do
+    with {run_id, ""} <- Integer.parse(run),
+         true <- label in ~w(A B C),
+         {:ok, chosen} <- Gate.choose(run_id, label) do
+      {:noreply,
+       socket
+       |> info("Chose #{chosen}: replaying it on a clean worker before it can become a PR.")
+       |> refresh()}
+    else
+      {:error, :not_queued} ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "The harness isn't running, so nothing was replayed. Choose again when it's back."
+         )}
+
+      {:error, :not_qualified} ->
+        {:noreply,
+         put_flash(socket, :error, "That fix didn't pass the checks, so it can't be chosen.")}
+
+      {:error, :no_code_change} ->
+        {:noreply,
+         put_flash(socket, :error, "That fix changes no .go code, so there's nothing to replay.")}
+
+      {:error, :no_approved_test} ->
+        {:noreply, put_flash(socket, :error, "This run has no approved test on record.")}
+
+      _not_choosable ->
+        {:noreply, put_flash(socket, :error, "That run isn't waiting for a choice.")}
     end
   end
 
@@ -179,7 +252,8 @@ defmodule AtavachronWeb.DashboardLive do
       snapshot: harness(&Admission.snapshot/0, @down),
       limit: harness(&Settings.limit/0, nil),
       attempts: recent_attempts(),
-      runs: recent_runs()
+      runs: recent_runs(),
+      choosing: choosing()
     )
   end
 
@@ -201,12 +275,66 @@ defmodule AtavachronWeb.DashboardLive do
 
   defp recent_runs, do: Repo.all(from r in Run, order_by: [desc: r.id], limit: @runs_shown)
 
+  # Runs waiting for a person to choose a fix, each with its latest A, B and C.
+  defp choosing do
+    runs =
+      Repo.all(
+        from r in Run,
+          where: r.state == "judging" and is_nil(r.winner_label),
+          order_by: [desc: r.id]
+      )
+
+    ids = Enum.map(runs, & &1.id)
+
+    latest =
+      from(a in Attempt,
+        where: a.run_id in ^ids and a.label in ["A", "B", "C"],
+        order_by: [asc: a.try_number, asc: a.id]
+      )
+      |> Repo.all()
+      |> Map.new(&{{&1.run_id, &1.label}, &1})
+
+    for run <- runs do
+      {run,
+       for(
+         label <- ~w(A B C),
+         Map.has_key?(latest, {run.id, label}),
+         do: {label, latest[{run.id, label}]}
+       )}
+    end
+  end
+
+  defp diff_stats(diff) when is_binary(diff) and diff != "" do
+    lines = String.split(diff, "\n")
+
+    added =
+      Enum.count(lines, &(String.starts_with?(&1, "+") and not String.starts_with?(&1, "+++")))
+
+    removed =
+      Enum.count(lines, &(String.starts_with?(&1, "-") and not String.starts_with?(&1, "---")))
+
+    "+#{added} −#{removed}"
+  end
+
+  defp diff_stats(_none), do: "no change"
+
+  defp stripped_note(%{diff: diff}) do
+    case Atavachron.Repro.stripped(diff) do
+      [] -> nil
+      paths -> "Left out of the replay and the PR: " <> Enum.join(Enum.take(paths, 5), ", ")
+    end
+  end
+
   defp issue_link(number), do: @issues <> Integer.to_string(number)
 
   # Where a run is, in words. A reproducing run with a test on record is in V.
   defp run_label(%{state: "reproducing", repro: %{"test" => _}}), do: "verifying the test"
   defp run_label(%{state: "reproducing"}), do: "writing a test"
   defp run_label(%{state: "repro_review"}), do: "waiting for you"
+  defp run_label(%{state: "attempting"}), do: "trying fixes"
+  defp run_label(%{state: "judging", winner_label: w}) when is_binary(w), do: "replaying #{w}"
+  defp run_label(%{state: "judging"}), do: "choose a fix"
+  defp run_label(%{state: "fix_review", winner_label: w}), do: "fix chosen: #{w}"
   defp run_label(%{state: state}), do: String.replace(state, "_", " ")
 
   defp run_class(state) when state in ~w(reproducing attempting judging), do: "badge-info"
@@ -214,6 +342,37 @@ defmodule AtavachronWeb.DashboardLive do
   defp run_class("pr_drafted"), do: "badge-success"
   defp run_class("failed"), do: "badge-error"
   defp run_class(_ended), do: "badge-ghost"
+
+  # A fix attempt's approach and what the checks found, in words.
+  defp checks_line(%{evidence: %{"checks" => %{} = checks} = evidence}) do
+    test =
+      if match?(%{"result" => "passes"}, checks["approved_test"]),
+        do: "approved test passes 3/3",
+        else: "approved test still fails"
+
+    suite =
+      case checks["package_tests"] do
+        %{"result" => "passes"} ->
+          "package tests pass"
+
+        %{"result" => "build_failed"} ->
+          "package doesn't build"
+
+        %{"failing" => [_ | _] = failing} ->
+          "package tests fail: " <> Enum.join(Enum.take(failing, 3), ", ")
+
+        _other ->
+          "package tests fail"
+      end
+
+    edited = if checks["test_untouched"] == false, do: ["edited the approved test"], else: []
+
+    [evidence["strategy"], test, suite | edited]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(" · ")
+  end
+
+  defp checks_line(_attempt), do: nil
 
   defp cost(%{evidence: %{"fixer" => %{"cost_usd" => cost}}}) when is_number(cost),
     do: "$" <> :erlang.float_to_binary(cost / 1, decimals: 3)
@@ -247,7 +406,7 @@ defmodule AtavachronWeb.DashboardLive do
           <div>
             <h1 class="text-2xl font-semibold">Harness</h1>
             <p class="text-sm opacity-70">
-              An issue in, a test that proves the bug, three sandboxed fixes, one winner on evidence.
+              Checks flyctl bug reports: proves a bug with a failing test, or tells you why it can't. Real bugs then get three sandboxed fixes, judged by tests.
             </p>
           </div>
           <span :if={is_nil(@limit)} class="badge badge-error">harness down</span>
@@ -255,13 +414,13 @@ defmodule AtavachronWeb.DashboardLive do
 
         <section id="intake" class="card bg-base-200">
           <div class="card-body gap-3 p-5">
-            <h2 class="card-title text-base">Run on a flyctl issue</h2>
+            <h2 class="card-title text-base">Check a flyctl bug report</h2>
             <form id="intake-form" phx-submit="preview_issue" class="flex gap-2">
               <input
                 type="text"
                 name="ref"
                 value={@issue_ref}
-                placeholder="5491, or the issue's github.com address"
+                placeholder="5491, or the bug report's GitHub address"
                 maxlength="200"
                 autocomplete="off"
                 class="input input-sm grow font-mono"
@@ -276,7 +435,7 @@ defmodule AtavachronWeb.DashboardLive do
             </form>
             <p :if={@intake_error} class="text-sm text-error font-medium">{@intake_error}</p>
             <p :if={is_nil(@issue) and is_nil(@intake_error)} class="text-xs opacity-70">
-              Only a real, open flyctl issue gets in: the harness fetches GitHub's copy and checks it, you read it here, and exactly this text is what Claude sees.
+              Only a real, open flyctl bug report gets in: the harness fetches GitHub's copy and checks it, you read it here, and exactly this text is what Claude sees.
             </p>
 
             <div :if={@issue} id="issue-preview" class="space-y-3">
@@ -306,7 +465,7 @@ defmodule AtavachronWeb.DashboardLive do
                 >{@issue.body}</pre>
               </details>
               <div id="triage" class="text-xs space-y-1">
-                <p class="font-medium">Pull requests that reference this issue:</p>
+                <p class="font-medium">Pull requests that reference this bug report:</p>
                 <ul :if={@triage.prs != []} class="list-disc pl-5">
                   <li :for={pr <- @triage.prs}>
                     <a href={pr.url} target="_blank" rel="noopener noreferrer" class="link">#{pr.number}</a>
@@ -322,7 +481,7 @@ defmodule AtavachronWeb.DashboardLive do
                   Names files that aren't in flyctl at {@triage.baseline}: {Enum.join(
                     @triage.missing,
                     ", "
-                  )}. The report may be inaccurate; read it closely.
+                  )}. The bug report may be inaccurate; read it closely.
                 </p>
                 <p :if={@triage.missing == :unknown} class="opacity-70">
                   Couldn't read flyctl's file list, so the files it names weren't checked.
@@ -360,6 +519,56 @@ defmodule AtavachronWeb.DashboardLive do
           </div>
         </section>
 
+        <section :if={@choosing != []} id="choose" class="space-y-4">
+          <div :for={{run, fixes} <- @choosing} id={"choose-#{run.id}"} class="card bg-base-200">
+            <div class="card-body gap-3 p-5">
+              <h2 class="card-title text-base">
+                Choose a fix for run {run.id} · #{run.issue_number} {run.issue_title}
+              </h2>
+              <p class="text-xs opacity-80">
+                Each fix was checked by code on the worker where it was written. Choosing one replays only its changes to non-test .go files on a clean worker, on top of the approved test, with the same checks, before it can become a PR. Passing the checks doesn't make two fixes equal: read the summaries and diffs.
+              </p>
+              <div class="grid gap-3 lg:grid-cols-3">
+                <div
+                  :for={{label, fix} <- fixes}
+                  id={"fix-#{run.id}-#{label}"}
+                  class="card bg-base-100"
+                >
+                  <div class="card-body gap-2 p-4">
+                    <h3 class="font-semibold text-sm flex items-center justify-between gap-2">
+                      <span>{label} · {fix.evidence["strategy"]}</span>
+                      <span class="font-mono text-xs opacity-70">{diff_stats(fix.diff)} · {cost(fix)}</span>
+                    </h3>
+                    <p class={[
+                      "text-xs",
+                      if(Runs.qualifies?(fix), do: "text-success", else: "text-warning")
+                    ]}>
+                      {checks_line(fix) || fix.error || fix.state}
+                    </p>
+                    <pre class="text-xs whitespace-pre-wrap max-h-72 overflow-y-auto">{fix.output_tail}</pre>
+                    <details :if={fix.diff}>
+                      <summary class="text-xs cursor-pointer opacity-70">the diff</summary>
+                      <pre class="text-xs bg-base-200 p-2 overflow-x-auto mt-1">{fix.diff}</pre>
+                    </details>
+                    <p :if={stripped_note(fix)} class="text-xs opacity-70">{stripped_note(fix)}</p>
+                    <button
+                      :if={Runs.qualifies?(fix)}
+                      phx-click="choose"
+                      phx-value-run={run.id}
+                      phx-value-label={label}
+                      phx-disable-with="Choosing..."
+                      class="btn btn-sm btn-primary"
+                      disabled={is_nil(@limit)}
+                    >
+                      Choose {label}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <section id="runs">
           <h2 class="font-medium mb-2">Runs</h2>
           <div
@@ -385,10 +594,10 @@ defmodule AtavachronWeb.DashboardLive do
 
             <div :if={run.state == "repro_review"} id={"review-#{run.id}"} class="card bg-base-200">
               <div class="card-body gap-3 p-4">
-                <h3 class="font-semibold text-sm">Does this test show the bug in the issue?</h3>
+                <h3 class="font-semibold text-sm">Does this test show the bug in the bug report?</h3>
                 <p class="text-xs opacity-80">
                   Claude wrote <span class="font-mono">{run.repro["test"]}</span>
-                  in <span class="font-mono">{run.repro["package"]}</span>. Code applied it to a clean copy of flyctl and ran it 3 times: it failed on an assertion every time. Approve only if it checks what the issue reports.
+                  in <span class="font-mono">{run.repro["package"]}</span>. Code applied it to a clean copy of flyctl and ran it 3 times: it failed on an assertion every time. Approve only if it checks what the bug report describes.
                 </p>
                 <details open>
                   <summary class="text-xs cursor-pointer opacity-70">
@@ -403,8 +612,15 @@ defmodule AtavachronWeb.DashboardLive do
                   <pre class="text-xs bg-base-100 p-2 mt-1 max-h-96 overflow-auto">{run.repro["diff"]}</pre>
                 </details>
                 <div class="flex flex-wrap items-center gap-3">
-                  <button class="btn btn-sm btn-primary" disabled>
+                  <button
+                    phx-click="approve"
+                    phx-value-run={run.id}
+                    phx-disable-with="Approving..."
+                    class="btn btn-sm btn-primary"
+                    disabled={is_nil(@limit)}
+                  >
                     <.icon name="hero-check" class="size-4" /> Approve
+                    <span class="text-xs font-normal opacity-70">≤ $3</span>
                   </button>
                   <button
                     phx-click="reject"
@@ -415,7 +631,7 @@ defmodule AtavachronWeb.DashboardLive do
                     <.icon name="hero-x-mark" class="size-4" /> Reject
                   </button>
                   <p class="text-xs opacity-70">
-                    Approve will start three fix attempts that must pass this test (next step). Reject ends the run as cannot reproduce.
+                    Approve starts three fix attempts, each with a different approach (smallest change, root cause, two hypotheses); each must make this test pass, at most $1 each. Reject ends the run as cannot reproduce.
                   </p>
                 </div>
               </div>
@@ -612,6 +828,15 @@ defmodule AtavachronWeb.DashboardLive do
               <span class="font-mono tabular-nums text-right">{cost(a)}</span>
               <span class="text-error font-semibold truncate">{a.error}</span>
             </div>
+            <p
+              :if={checks_line(a)}
+              class={[
+                "text-xs mt-1",
+                if(Runs.qualifies?(a), do: "text-success", else: "text-warning")
+              ]}
+            >
+              {checks_line(a)}
+            </p>
             <details :if={a.diff || a.output_tail} class="mt-1">
               <summary class="text-xs cursor-pointer opacity-70">output and diff</summary>
               <pre :if={a.output_tail} class="text-xs whitespace-pre-wrap mt-1">{a.output_tail}</pre>

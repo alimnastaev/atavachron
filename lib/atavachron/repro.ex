@@ -1,28 +1,32 @@
 defmodule Atavachron.Repro do
   @moduledoc """
-  The reproduction gate: before any fix, Claude writes one test (attempt R), and
-  code proves it reproduces the bug (attempt V).
+  The reproduction gate's checks, and the checks on fixes made against an
+  approved test. Code runs them; Claude never grades its own work.
 
     * `check_diff/1` accepts R's diff only if it changes nothing but plain
-      `_test.go` files and adds exactly one `func TestXxx(t *testing.T)`.
-    * `verify_argv/2` applies that test to a freshly cleaned copy and runs it
-      three times; `result/4` reads the exit code and `verdict/3` the
+      `_test.go` files, adds exactly one `func TestXxx(t *testing.T)`, and
+      doesn't read flyctl's source (no `go/parser` or `go/ast`): the test must
+      call flyctl code.
+    * `verify_argv/2` (V) applies that test to a freshly cleaned copy and runs
+      it three times; `result/4` reads the exit code and `verdict/3` the
       `go test -json` output. Every run must build, run the test and fail it
-      through a `t.Error`/`t.Fatal` report. A pass, a skip, a hang, a panic, a
-      build failure, a flaky result or a diff that doesn't apply means
-      "not reproduced".
+      through a `t.Error`/`t.Fatal` report.
+    * For fixes A, B and C: `apply_argv/1` puts the approved test in first,
+      committed on the worker. After the fix, `rerun_argv/2` and `after_fix/4`
+      require the test to pass in all three runs, and `suite_argv/1` and
+      `suite/2` run the package's tests once and name any that fail.
 
-  The diff, the test name and the package reach the shell only as arguments,
-  never as part of the script. Runs are separated by a random boundary, so
+  The diff, test name, package and boundary reach the shell only as arguments,
+  never as part of a script. Runs are separated by a random boundary, so
   ordinary test output can't fake extra runs. A test written to cheat runs as
-  the same user and could still find the boundary, so the verdict is evidence
-  for the human review, not a replacement for it. Test output is untrusted: it's
-  stored cut short and shown escaped.
+  the same user and could still find the boundary, so these results are
+  evidence for a person, not a replacement for one. Test output is untrusted:
+  it's stored cut short and shown escaped.
   """
 
   @runs 3
   @max_diff 32_768
-  # Exit codes of @script; keep them in step with it.
+  # Exit codes of the scripts below; keep them in step.
   @apply_failed 90
   @no_go 91
 
@@ -42,11 +46,14 @@ defmodule Atavachron.Repro do
     "new mode ",
     "similarity index "
   ]
+  # Packages for reading Go source as data. A test that imports them checks the
+  # code's text, not its behaviour (bug report #3577, run 10).
+  @source_reading ["\"go/parser\"", "\"go/ast\"", "\"golang.org/x/tools/go/"]
 
-  # Each run gets 2 minutes, so a hanging test ends as "not reproduced" inside
-  # the attempt's timeout, instead of timing out the attempt (an infra error the
-  # controller would retry).
-  @script ~S"""
+  # V: apply R's test to a clean copy, then 3 runs of it. Each run gets 2
+  # minutes, so a hanging test ends as "not reproduced" inside the attempt's
+  # timeout, instead of timing out the attempt (an infra error, retried).
+  @verify_script ~S"""
   set -eu
   command -v go >/dev/null 2>&1 || exit 91
   printf '%s' "$1" | git -c core.fsmonitor=false -c core.hooksPath=/dev/null apply --whitespace=nowarn - 2>&1 || exit 90
@@ -56,6 +63,37 @@ defmodule Atavachron.Repro do
     go test -count=1 -json -timeout 2m -run "^$2\$" "./$3" 2>&1 || true
     i=$((i + 1))
   done
+  """
+
+  # A, B, C: the approved test goes in first and is committed on the worker
+  # (never pushed: the worker is restored afterwards), so the fix's diff is the
+  # fix alone. git's hooks, fsmonitor and signing are off.
+  @apply_script ~S"""
+  # atavachron apply test
+  set -eu
+  printf '%s' "$1" | git -c core.fsmonitor=false -c core.hooksPath=/dev/null apply --whitespace=nowarn - 2>&1
+  git -c core.fsmonitor=false add -A
+  git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.name=atavachron -c user.email=atavachron@example.invalid commit -q --no-verify -m "atavachron: the approved test" 2>&1
+  """
+
+  # After a fix: the approved test, 3 runs, the same way V ran it.
+  @rerun_script ~S"""
+  # atavachron rerun
+  set -eu
+  command -v go >/dev/null 2>&1 || exit 91
+  i=1
+  while [ "$i" -le 3 ]; do
+    echo "$3 run $i"
+    go test -count=1 -json -timeout 2m -run "^$1\$" "./$2" 2>&1 || true
+    i=$((i + 1))
+  done
+  """
+
+  # After a fix: the package's own tests, once. exec keeps go's exit code.
+  @suite_script ~S"""
+  # atavachron suite
+  command -v go >/dev/null 2>&1 || exit 91
+  exec go test -count=1 -json -timeout 5m "./$1" 2>&1
   """
 
   @type repro :: %{test: String.t(), package: String.t(), diff: String.t()}
@@ -72,29 +110,25 @@ defmodule Atavachron.Repro do
 
     with :ok <- plain_changes(lines),
          :ok <- only_test_files(lines),
+         :ok <- calls_code(lines),
          {:ok, test, path} <- one_new_test(lines) do
       {:ok, %{test: test, package: Path.dirname(path), diff: diff}}
     end
   end
 
-  @doc """
-  The verify command: a fixed script; the diff, test, package and boundary are
-  its arguments. The diff gets exactly one final newline, which git apply needs.
-  """
+  @doc "V's command: a fixed script; the diff, test, package and boundary are arguments."
   @spec verify_argv(repro(), String.t()) :: [String.t()]
-  def verify_argv(%{diff: diff, test: test, package: package}, boundary) do
-    diff = String.trim_trailing(diff, "\n") <> "\n"
-    ["/bin/sh", "-c", @script, "verify", diff, test, package, boundary]
-  end
+  def verify_argv(%{diff: diff, test: test, package: package}, boundary),
+    do: ["/bin/sh", "-c", @verify_script, "verify", newline(diff), test, package, boundary]
 
   @doc "A fresh run boundary for one verification."
   @spec boundary() :: String.t()
   def boundary, do: "ATAVACHRON-RUN-" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
 
   @doc """
-  Reads the verify command's exit code and output. A diff that doesn't apply to
-  the clean copy is a verdict ("not reproduced"); Go missing from the sandbox,
-  or any other failure of the script, is an infra error.
+  Reads V's exit code and output. A diff that doesn't apply to the clean copy
+  is a verdict ("not reproduced"); Go missing from the sandbox, or any other
+  failure of the script, is an infra error.
   """
   @spec result(integer(), String.t(), String.t(), String.t()) ::
           {:ok, map()} | {:error, String.t()}
@@ -114,15 +148,13 @@ defmodule Atavachron.Repro do
   def result(code, _output, _test, _boundary), do: {:error, "verify exited #{code}"}
 
   @doc """
-  Reads the output of a verify run that applied cleanly. "reproduced" only if
-  all #{@runs} runs failed the test through a t.Error/t.Fatal report; otherwise
-  "not_reproduced" with a reason. Also returns each run's kind and the most
-  telling output, cut short.
+  Reads V's output. "reproduced" only if all #{@runs} runs failed the test
+  through a t.Error/t.Fatal report; otherwise "not_reproduced" with a reason.
+  Also returns each run's kind and the most telling output, cut short.
   """
   @spec verdict(String.t(), String.t(), String.t()) :: map()
   def verdict(output, test, boundary) do
-    marker = Regex.compile!("^" <> Regex.escape(boundary) <> " run [0-9]+$", "m")
-    results = output |> String.split(marker) |> tl() |> Enum.map(&run_result(&1, test))
+    results = runs(output, test, boundary)
     kinds = Enum.map(results, &elem(&1, 0))
     record = %{"runs" => Enum.map(kinds, &Atom.to_string/1), "failure" => failure_text(results)}
 
@@ -130,6 +162,131 @@ defmodule Atavachron.Repro do
       do: Map.put(record, "verdict", "reproduced"),
       else: Map.merge(record, %{"verdict" => "not_reproduced", "reason" => reason(kinds)})
   end
+
+  @doc "Puts the approved test in and commits it on the worker, before a fix."
+  @spec apply_argv(repro()) :: [String.t()]
+  def apply_argv(%{diff: diff}), do: ["/bin/sh", "-c", @apply_script, "apply", newline(diff)]
+
+  @doc "After a fix: the approved test, 3 runs."
+  @spec rerun_argv(repro(), String.t()) :: [String.t()]
+  def rerun_argv(%{test: test, package: package}, boundary),
+    do: ["/bin/sh", "-c", @rerun_script, "rerun", test, package, boundary]
+
+  @doc """
+  After a fix, the approved test must pass in all #{@runs} runs. Returns
+  "passes" or "fails", with each run's kind and, when it fails, the failure.
+  """
+  @spec after_fix(integer(), String.t(), String.t(), String.t()) ::
+          {:ok, map()} | {:error, String.t()}
+  def after_fix(0, output, test, boundary) do
+    results = runs(output, test, boundary)
+    kinds = Enum.map(results, &elem(&1, 0))
+    passes = length(kinds) == @runs and Enum.all?(kinds, &(&1 == :passed))
+
+    {:ok,
+     %{
+       "result" => if(passes, do: "passes", else: "fails"),
+       "runs" => Enum.map(kinds, &Atom.to_string/1),
+       "failure" => if(passes, do: nil, else: failure_text(results))
+     }}
+  end
+
+  def after_fix(@no_go, _output, _test, _boundary),
+    do: {:error, "go isn't on PATH in the sandbox"}
+
+  def after_fix(code, _output, _test, _boundary), do: {:error, "rerun exited #{code}"}
+
+  @doc "After a fix: the package's own tests, once."
+  @spec suite_argv(String.t()) :: [String.t()]
+  def suite_argv(package), do: ["/bin/sh", "-c", @suite_script, "suite", package]
+
+  @doc """
+  Reads the package's test run: go's exit code decides; failing tests are named
+  (up to 20), so a judge can tell a failure all fixes share (the sandbox) from
+  one a single fix caused.
+  """
+  @spec suite(integer(), String.t()) :: {:ok, map()} | {:error, String.t()}
+  def suite(0, _output), do: {:ok, %{"result" => "passes", "failing" => []}}
+  def suite(@no_go, _output), do: {:error, "go isn't on PATH in the sandbox"}
+
+  def suite(_code, output) do
+    lines = String.split(output, "\n", trim: true)
+    events = events(lines)
+
+    failing =
+      for %{"Action" => "fail", "Test" => name} <- events, is_binary(name), uniq: true, do: name
+
+    result = if build_failed?(lines, events), do: "build_failed", else: "fails"
+    {:ok, %{"result" => result, "failing" => Enum.take(failing, 20)}}
+  end
+
+  @doc "The files a diff touches, by their paths in the repository."
+  @spec changed_paths(String.t() | nil) :: [String.t()]
+  def changed_paths(diff) when is_binary(diff) do
+    for line <- String.split(diff, "\n"),
+        path <- paths_in(line),
+        path != "/dev/null",
+        uniq: true,
+        do: path
+  end
+
+  def changed_paths(_none), do: []
+
+  # Step 6: a chosen fix's code goes onto the approved test on a clean worker.
+  @replay_script ~S"""
+  # atavachron replay
+  set -eu
+  printf '%s' "$1" | git -c core.fsmonitor=false -c core.hooksPath=/dev/null apply --whitespace=nowarn - 2>&1
+  """
+  @code_path ~r{\A(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.go\z}
+
+  @doc "Applies a chosen fix's code (from `code_only/1`) on top of the approved test."
+  @spec replay_argv(String.t()) :: [String.t()]
+  def replay_argv(code_diff), do: ["/bin/sh", "-c", @replay_script, "replay", newline(code_diff)]
+
+  @doc """
+  The part of a fix that a replay applies and a PR ships: changes to non-test
+  `.go` files only. Test files, testdata, go.mod/go.sum and anything else, and
+  any rename, deletion, mode change, symlink or binary, are left out; `stripped/1`
+  lists them for the person to see.
+  """
+  @spec code_only(String.t() | nil) :: String.t()
+  def code_only(diff), do: diff |> sections() |> Enum.filter(&code_section?/1) |> Enum.join()
+
+  @doc "The files `code_only/1` leaves out of a fix."
+  @spec stripped(String.t() | nil) :: [String.t()]
+  def stripped(diff) do
+    for section <- sections(diff),
+        not code_section?(section),
+        uniq: true,
+        do: section_path(section)
+  end
+
+  defp sections(diff) when is_binary(diff) and diff != "" do
+    diff
+    |> String.split(~r/(?=^diff --git )/m, trim: true)
+    |> Enum.filter(&String.starts_with?(&1, "diff --git "))
+  end
+
+  defp sections(_none), do: []
+
+  defp section_path(section) do
+    case section |> String.split("\n", parts: 2) |> hd() |> paths_in() do
+      [_a, b] -> b
+      [other] -> other
+      [] -> "(unknown)"
+    end
+  end
+
+  defp code_section?(section) do
+    path = section_path(section)
+
+    Regex.match?(@code_path, path) and not String.ends_with?(path, "_test.go") and
+      not String.contains?("/" <> path, "/testdata/") and
+      not Enum.any?(String.split(section, "\n"), &special?/1)
+  end
+
+  defp newline(diff), do: String.trim_trailing(diff, "\n") <> "\n"
 
   defp plain_changes(lines) do
     if Enum.any?(lines, &special?/1),
@@ -157,6 +314,16 @@ defmodule Atavachron.Repro do
         {:error, "only _test.go files may change, not " <> Enum.join(Enum.take(other, 3), ", ")}
     end
   end
+
+  defp calls_code(lines) do
+    if Enum.any?(lines, &reads_source?/1),
+      do: {:error, "the test reads flyctl's source instead of calling its code"},
+      else: :ok
+  end
+
+  defp reads_source?("+++" <> _header), do: false
+  defp reads_source?("+" <> line), do: Enum.any?(@source_reading, &String.contains?(line, &1))
+  defp reads_source?(_line), do: false
 
   defp paths_in("diff --git a/" <> rest) do
     case String.split(rest, " b/", parts: 2) do
@@ -198,9 +365,17 @@ defmodule Atavachron.Repro do
     end
   end
 
+  defp runs(output, test, boundary) do
+    marker = Regex.compile!("^" <> Regex.escape(boundary) <> " run [0-9]+$", "m")
+    output |> String.split(marker) |> tl() |> Enum.map(&run_result(&1, test))
+  end
+
+  defp events(lines),
+    do: for("{" <> _ = line <- lines, {:ok, %{} = event} <- [Jason.decode(line)], do: event)
+
   defp run_result(chunk, test) do
     lines = String.split(chunk, "\n", trim: true)
-    events = for "{" <> _ = line <- lines, {:ok, %{} = event} <- [Jason.decode(line)], do: event
+    events = events(lines)
     own = Enum.filter(events, &(&1["Test"] == test))
 
     final =

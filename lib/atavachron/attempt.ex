@@ -8,14 +8,22 @@ defmodule Atavachron.Attempt do
 
     1. check the worker's baseline is on the run's upstream commit;
     2. check the firewall is enforced, from inside the sandbox (a canary);
-    3. check the worker's repo really is clean: HEAD on that commit, no changes;
-    4. run the fixer: `{:command, argv}`, `{:claude, prompt, opts}` or `{:verify, repro, boundary}`;
-    5. capture the diff with sealed git and store it.
+    3. check the seal holds (no sudo, no API socket, no capabilities);
+    4. check the worker's repo really is clean: HEAD on that commit, no changes;
+    5. with an approved test (fixes A, B, C): apply it and commit it on the
+       worker, so the fix's diff is the fix alone;
+    6. run the fixer: `{:command, argv}`, `{:claude, prompt, opts}` or
+       `{:verify, repro, boundary}`;
+    7. capture the diff with sealed git and store it;
+    8. with an approved test, code checks the fix: the test must pass in all 3
+       runs, the package's tests run once, and the test's file is untouched.
 
-  A failure of the worker or the network, an open or unproven firewall, or a
-  worker that isn't clean, ends the process with :infra_error: the controller
-  cleans the worker and retries. A fixer that fails (a bad exit, or Claude
-  stopping on its budget) is recorded and ends normally: retrying would repeat it.
+  A failure of the worker or the network, an open or unproven firewall or seal,
+  or a worker that isn't clean, ends the process with :infra_error: the
+  controller cleans the worker and retries. A fixer that fails (a bad exit, or
+  Claude stopping on its budget) is recorded and ends normally: retrying would
+  repeat it. Checks that find a problem (the test still fails, the package's
+  tests fail, the test was edited) are evidence on a finished attempt.
   """
   use GenServer, restart: :temporary
   require Logger
@@ -23,7 +31,7 @@ defmodule Atavachron.Attempt do
   alias Atavachron.Records.Attempt, as: AttemptRecord
   alias Atavachron.{Claude, Firewall, Repo, Repro, SpriteClient, Workers}
 
-  # Step 3, read-only. Prints HEAD, then one line per changed or untracked
+  # Step 4, read-only. Prints HEAD, then one line per changed or untracked
   # path. stderr is dropped so a git warning can't pass for a change; a failure
   # still shows in the exit code. fsmonitor is off: the repo's config must not
   # run commands.
@@ -36,6 +44,10 @@ defmodule Atavachron.Attempt do
   @diff_script "git add -A && git -c core.fsmonitor=false -c core.hooksPath=/dev/null " <>
                  "diff --cached --no-ext-diff --no-textconv --no-color"
   @fix_timeout :timer.minutes(15)
+  # After a fix: 3 runs of the approved test (2 minutes each, plus building),
+  # then the package's tests once (5 minutes, plus building).
+  @rerun_timeout :timer.minutes(8)
+  @suite_timeout :timer.minutes(7)
   @tail_lines 50
 
   def start_link(job), do: GenServer.start_link(__MODULE__, job)
@@ -50,12 +62,12 @@ defmodule Atavachron.Attempt do
     record = start_record(job, worker)
 
     case run_steps(job, worker) do
-      {:ok, %{diff: diff, fix: fix}} ->
+      {:ok, %{diff: diff, fix: fix, checks: checks}} ->
         finish(record, %{
           state: "finished",
           diff: diff,
           output_tail: fix.output,
-          evidence: %{"fixer" => fix.meta, "firewall" => "verified", "seal" => "verified"}
+          evidence: evidence(job, fix, checks)
         })
 
         {:stop, :normal, job}
@@ -65,7 +77,7 @@ defmodule Atavachron.Attempt do
           state: "failed",
           error: "fix: " <> why,
           output_tail: fix.output,
-          evidence: %{"fixer" => fix.meta, "firewall" => "verified", "seal" => "verified"}
+          evidence: evidence(job, fix, nil)
         })
 
         {:stop, :normal, job}
@@ -81,9 +93,11 @@ defmodule Atavachron.Attempt do
          :ok <- timed(job, :firewall_check, fn -> check_firewall(job) end),
          :ok <- timed(job, :seal_check, fn -> check_seal(job) end),
          :ok <- timed(job, :clean_check, fn -> check_clean(job) end),
+         :ok <- timed(job, :apply_test, fn -> apply_test(job) end),
          {:ok, fix} <- timed(job, :fix, fn -> fix(job) end),
-         {:ok, diff} <- timed(job, :diff, fn -> diff(job.worker) end) do
-      {:ok, %{diff: diff, fix: fix}}
+         {:ok, diff} <- timed(job, :diff, fn -> diff(job.worker) end),
+         {:ok, checks} <- timed(job, :checks, fn -> checks(job, diff) end) do
+      {:ok, %{diff: diff, fix: fix, checks: checks}}
     end
   end
 
@@ -169,6 +183,24 @@ defmodule Atavachron.Attempt do
     end
   end
 
+  # Step 5: with an approved test, it goes in first and is committed on the
+  # worker, so the fix's diff is the fix alone. Never pushed: the worker is
+  # restored after the attempt.
+  defp apply_test(%{test: %{} = repro, worker: worker}) do
+    case SpriteClient.run_sealed(worker, Repro.apply_argv(repro), timeout: :timer.minutes(1)) do
+      {:ok, %{code: 0}} ->
+        :ok
+
+      {:ok, %{code: code}} ->
+        {:infra_error, :apply_test, "the approved test didn't apply (exit #{code})"}
+
+      {:error, reason} ->
+        {:infra_error, :apply_test, why(reason)}
+    end
+  end
+
+  defp apply_test(_job), do: :ok
+
   defp fix(%{fixer: {:command, argv}, worker: worker}) do
     case SpriteClient.run_sealed(worker, argv, timeout: @fix_timeout) do
       {:ok, %{code: 0, output: output}} ->
@@ -226,6 +258,24 @@ defmodule Atavachron.Attempt do
     end
   end
 
+  # Step 6: a chosen fix, replayed with no AI on a clean worker: only its code
+  # (Repro.code_only), on top of the approved test. The checks that follow are
+  # the evidence a PR rests on. A fix that no longer applies is a failed
+  # attempt, not retried.
+  defp fix(%{fixer: {:replay, code}, worker: worker}) do
+    case SpriteClient.run_sealed(worker, Repro.replay_argv(code), timeout: :timer.minutes(1)) do
+      {:ok, %{code: 0}} ->
+        {:ok, %{output: "", meta: %{"replay" => true}}}
+
+      {:ok, %{code: code, output: output}} ->
+        {:fixer_failed, "the fix didn't apply to a clean copy (exit #{code})",
+         %{output: tail(output), meta: %{}}}
+
+      {:error, reason} ->
+        {:infra_error, :fix, why(reason)}
+    end
+  end
+
   defp diff(worker) do
     case SpriteClient.run_sealed(worker, ["/bin/sh", "-c", @diff_script],
            timeout: :timer.minutes(2)
@@ -235,6 +285,51 @@ defmodule Atavachron.Attempt do
       {:error, reason} -> {:infra_error, :diff, why(reason)}
     end
   end
+
+  # Step 8: code, not Claude, checks a fix made against an approved test. What
+  # the checks find is evidence; only a broken sandbox is an infra error.
+  defp checks(%{test: %{} = repro} = job, diff) do
+    boundary = Repro.boundary()
+
+    with {:ok, rerun} <-
+           check(job, Repro.rerun_argv(repro, boundary), @rerun_timeout, fn code, output ->
+             Repro.after_fix(code, output, repro.test, boundary)
+           end),
+         {:ok, suite} <-
+           check(job, Repro.suite_argv(repro.package), @suite_timeout, &Repro.suite/2) do
+      untouched =
+        MapSet.disjoint?(
+          MapSet.new(Repro.changed_paths(diff)),
+          MapSet.new(Repro.changed_paths(repro.diff))
+        )
+
+      {:ok, %{"approved_test" => rerun, "package_tests" => suite, "test_untouched" => untouched}}
+    end
+  end
+
+  defp checks(_job, _diff), do: {:ok, nil}
+
+  defp check(job, argv, timeout, read) do
+    case SpriteClient.run_sealed(job.worker, argv, env: Claude.env(), timeout: timeout) do
+      {:ok, %{code: code, output: output}} ->
+        case read.(code, output) do
+          {:ok, result} -> {:ok, result}
+          {:error, message} -> {:infra_error, :checks, message}
+        end
+
+      {:error, reason} ->
+        {:infra_error, :checks, why(reason)}
+    end
+  end
+
+  defp evidence(job, fix, checks) do
+    %{"fixer" => fix.meta, "firewall" => "verified", "seal" => "verified"}
+    |> put_present("strategy", Map.get(job, :strategy))
+    |> put_present("checks", checks)
+  end
+
+  defp put_present(map, _key, nil), do: map
+  defp put_present(map, key, value), do: Map.put(map, key, value)
 
   defp timed(job, step, fun) do
     started = System.monotonic_time(:millisecond)

@@ -261,4 +261,174 @@ defmodule Atavachron.AttemptTest do
     assert Repo.get_by!(AttemptRecord, run_id: run.id, label: "V").error ==
              "fix: go isn't on PATH in the sandbox"
   end
+
+  # Fixes A, B and C against an approved test (step 5).
+  defp go_runs(boundary, action) do
+    Enum.map_join(1..3, fn n ->
+      events = [
+        %{"Action" => "run", "Test" => "TestSmoke"},
+        %{"Action" => "output", "Test" => "TestSmoke", "Output" => "    smoke_test.go:5: bug\n"},
+        %{"Action" => action, "Test" => "TestSmoke"}
+      ]
+
+      Enum.join(["#{boundary} run #{n}" | Enum.map(events, &Jason.encode!/1)], "\n") <> "\n"
+    end)
+  end
+
+  defp script_fix(fix_diff, rerun_action, suite_steps, apply_steps \\ [{:exit, 0}]) do
+    Fake.script(fn _worker, argv ->
+      case argv do
+        ["/bin/sh", "-c", "curl " <> _] ->
+          @closed
+
+        ["/bin/sh", "-c", "git -c core.fsmonitor=false rev-parse" <> _] ->
+          @clean
+
+        ["/bin/sh", "-c", "git add -A" <> _] ->
+          [{:out, fix_diff}, {:exit, 0}]
+
+        ["/bin/sh", "-c", "# atavachron apply test" <> _ | _] ->
+          apply_steps
+
+        ["/bin/sh", "-c", "# atavachron rerun" <> _ | _] ->
+          [{:out, go_runs(List.last(argv), rerun_action)}, {:exit, 0}]
+
+        ["/bin/sh", "-c", "# atavachron suite" <> _ | _] ->
+          suite_steps
+
+        _fixer ->
+          [{:out, "fixed\n"}, {:exit, 0}]
+      end
+    end)
+  end
+
+  defp fix_job(run) do
+    {:ok, repro} = Repro.check_diff(@test_diff)
+    Map.merge(job(run), %{test: repro, strategy: "smallest change"})
+  end
+
+  test "fix against an approved test: the test goes in first; code checks the fix after",
+       %{run: run} do
+    script_fix(@diff, "pass", [{:out, ""}, {:exit, 0}])
+
+    assert run_attempt(fix_job(run)) == :normal
+
+    record = Repo.get_by!(AttemptRecord, run_id: run.id, label: "A")
+    assert %{state: "finished", diff: @diff} = record
+
+    assert %{
+             "strategy" => "smallest change",
+             "checks" => %{
+               "approved_test" => %{"result" => "passes"},
+               "package_tests" => %{"result" => "passes"},
+               "test_untouched" => true
+             }
+           } = record.evidence
+
+    assert [
+             ["/bin/sh", "-c", "curl " <> _],
+             ["/bin/sh", "-c", "# atavachron seal probe" <> _],
+             ["/bin/sh", "-c", "git -c core.fsmonitor=false rev-parse" <> _],
+             ["/bin/sh", "-c", "# atavachron apply test" <> _ | _],
+             @fixer_argv,
+             ["/bin/sh", "-c", "git add -A" <> _],
+             ["/bin/sh", "-c", "# atavachron rerun" <> _ | _],
+             ["/bin/sh", "-c", "# atavachron suite" <> _ | _]
+           ] = commands()
+  end
+
+  test "fix against an approved test: a fix that fails the checks is evidence, not an error",
+       %{run: run} do
+    edits_test =
+      "diff --git a/smoke_test.go b/smoke_test.go\n--- a/smoke_test.go\n+++ b/smoke_test.go\n"
+
+    suite = Jason.encode!(%{"Action" => "fail", "Test" => "TestOther"}) <> "\n"
+    script_fix(edits_test, "fail", [{:out, suite}, {:exit, 1}])
+
+    assert run_attempt(fix_job(run)) == :normal
+
+    assert %{
+             "approved_test" => %{"result" => "fails"},
+             "package_tests" => %{"result" => "fails", "failing" => ["TestOther"]},
+             "test_untouched" => false
+           } = Repo.get_by!(AttemptRecord, run_id: run.id, label: "A").evidence["checks"]
+  end
+
+  test "fix against an approved test: a test that doesn't apply stops it before the fixer",
+       %{run: run} do
+    script_fix(@diff, "pass", [{:exit, 0}], [{:out, "error: patch failed\n"}, {:exit, 1}])
+
+    assert run_attempt(fix_job(run)) == :infra_error
+
+    assert Repo.get_by!(AttemptRecord, run_id: run.id, label: "A").error ==
+             "apply_test: the approved test didn't apply (exit 1)"
+
+    refute @fixer_argv in commands()
+  end
+
+  test "replay of a chosen fix: its code goes onto the approved test, then the same checks",
+       %{run: run} do
+    {:ok, repro} = Repro.check_diff(@test_diff)
+
+    code =
+      "diff --git a/smoke.go b/smoke.go\n--- a/smoke.go\n+++ b/smoke.go\n@@ -1 +1 @@\n-a\n+b\n"
+
+    script_fix(code, "pass", [{:out, ""}, {:exit, 0}])
+
+    job =
+      Map.merge(job(run), %{
+        id: {run.id, "W"},
+        label: "W",
+        fixer: {:replay, code},
+        test: repro,
+        strategy: "replay of B"
+      })
+
+    assert run_attempt(job) == :normal
+
+    record = Repo.get_by!(AttemptRecord, run_id: run.id, label: "W")
+    assert %{state: "finished", diff: ^code} = record
+
+    assert %{
+             "strategy" => "replay of B",
+             "checks" => %{"approved_test" => %{"result" => "passes"}, "test_untouched" => true}
+           } = record.evidence
+
+    assert ["/bin/sh", "-c", "# atavachron replay" <> _, "replay", ^code] =
+             Enum.find(commands(), &match?([_, _, "# atavachron replay" <> _ | _], &1))
+  end
+
+  test "replay of a chosen fix that no longer applies is a failed attempt, not retried",
+       %{run: run} do
+    {:ok, repro} = Repro.check_diff(@test_diff)
+
+    Fake.script(fn _worker, argv ->
+      case argv do
+        ["/bin/sh", "-c", "curl " <> _] ->
+          @closed
+
+        ["/bin/sh", "-c", "git -c core.fsmonitor=false rev-parse" <> _] ->
+          @clean
+
+        ["/bin/sh", "-c", "# atavachron replay" <> _ | _] ->
+          [{:out, "error: patch failed\n"}, {:exit, 1}]
+
+        _other ->
+          [{:exit, 0}]
+      end
+    end)
+
+    job =
+      Map.merge(job(run), %{
+        id: {run.id, "W"},
+        label: "W",
+        fixer: {:replay, "diff --git a/x.go b/x.go\n"},
+        test: repro
+      })
+
+    assert run_attempt(job) == :normal
+
+    assert %{state: "failed", error: "fix: the fix didn't apply to a clean copy (exit 1)"} =
+             Repo.get_by!(AttemptRecord, run_id: run.id, label: "W")
+  end
 end

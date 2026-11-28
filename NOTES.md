@@ -210,3 +210,28 @@
 - New Runs section: each run's state in words ("writing a test", "verifying the test", "waiting for you", "cannot reproduce" with the reason); once a run has ended, its test and output are folded up underneath.
 - A run in `repro_review` shows a review card: test name and package, the failure text and the test diff, all escaped. Reject works; Approve arrives with the fix attempts (step 5).
 - Known gap: if the controller is down at the moment Reproduce is clicked, the run exists without R and stays `reproducing` until the next boot fails it. The button is disabled while the harness is down, so only a restart race hits this. Future: `Gate.start` marks the run failed when it can't queue R.
+
+## Nov 27: step 5a (fixes against the approved test, attempt side)
+
+- Test rule (run 10, #3577): a reproduction test must call flyctl code. The reproduce prompt says so, and says to stop when the behaviour needs a live service; `check_diff` refuses tests importing `go/parser`, `go/ast` or `golang.org/x/tools/go/...`.
+- A job with an approved test: the Attempt applies it and commits it on the worker before the fixer (never pushed; the worker is restored), so the fix's diff is the fix alone.
+- After the fix, code collects evidence: the approved test must pass in all 3 runs; the package's tests run once (failing test names recorded); the fix must not touch the test's file. A fix that fails these is a finished attempt with evidence, not an error.
+- The fixes get the bug report exactly as a person reviewed it, taken back out of the run's stored prompt, plus one approach each: A smallest change, B root cause, C two hypotheses (#39).
+- Trade-off: package tests that fail in the sandbox for reasons unrelated to the fix (network, environment) fail for all three fixes alike; the judge compares failing test names across A, B and C instead of trusting one result.
+- Trade-off: the package's full `go test -json` output is read into memory before it's cut down; fine for flyctl's packages, a limit for huge ones.
+
+## Nov 27: step 5b (Approve, and settling fixes into judging)
+
+- `Gate.approve/2`: from `repro_review` to `attempting` (attempt_count 3, `repro.approved_at`), and queues A, B and C: each gets its approach, the approved test and a 40-minute limit (fix up to 15, checks up to 15). The fixes see the bug report exactly as the person reviewed it (`Prompts.reviewed_text`).
+- The approved test isn't re-checked at approval: rules added since (the source-reading rule) apply to new tests, not to one already reviewed. That's why run 10 can still be approved.
+- If nothing can be queued (controller down), the run goes back to review unchanged; if only some are queued, the run fails rather than settle with an attempt missing.
+- `Runs.settle` for a gate run: `judging` if any fix finished with a change, its approved test passed 3/3 and the test is untouched (`Runs.qualifies?/1`); otherwise `failed`, with one verdict per fix. The package's own tests are for the judge to compare, not a pass/fail gate.
+- Dashboard: Approve works; each fix shows its approach and what the checks found; the page says "bug report" in its own text (intake error messages unchanged).
+
+## Nov 28: step 6 (choose a fix, then replay it on a clean worker)
+
+- Dashboard: a "Choose a fix" card for each run in judging. For each fix: approach, checks, diff size, cost, Claude's summary, the diff (folded) and what a replay leaves out. Choose appears only on fixes that passed the checks.
+- `Gate.choose/3`: only a fix that passed can be chosen; it sets `winner_label` and queues attempt W (no AI), which applies the approved test and then only the fix's changes to non-test .go files (`Repro.code_only/1`) on a clean worker, then runs the same checks. Controller down: nothing is chosen.
+- W passes: `fix_review` with the winner. W fails: back to "choose a fix", with the reason. A restart mid-replay also goes back to choosing.
+- Why: step 5's checks ran on the worker where the fix was written, and a fix session could change files those checks rely on. The replay's checks are what a PR rests on, and they cost no AI.
+- Trade-off: a replay (and the PR) carries only non-test .go changes; tests a fix added are left out and listed on the card. Future: ship a fix's own new tests after a separate check.

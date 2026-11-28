@@ -225,4 +225,163 @@ defmodule Atavachron.GateTest do
 
     assert_receive {:enqueued, %{label: "V"}}, 1_000
   end
+
+  # Step 5: a person approves the test, and A, B and C try fixes against it.
+  defp approved(%{run: run, enqueue: enqueue} = ctx) do
+    in_review(ctx)
+    {:ok, "attempting"} = Gate.approve(run.id, enqueue: enqueue)
+  end
+
+  defp fix_evidence(test_result, untouched) do
+    %{
+      "checks" => %{
+        "approved_test" => %{"result" => test_result},
+        "package_tests" => %{"result" => "passes", "failing" => []},
+        "test_untouched" => untouched
+      }
+    }
+  end
+
+  test "approve: A, B and C are queued against the approved test, one approach each",
+       %{run: run, enqueue: enqueue} = ctx do
+    in_review(ctx)
+
+    assert Gate.approve(run.id, enqueue: enqueue) == {:ok, "attempting"}
+
+    assert %{state: "attempting", attempt_count: 3, repro: %{"approved_at" => _}} =
+             Repo.get!(Run, run.id)
+
+    jobs =
+      for label <- ~w(A B C) do
+        assert_received {:enqueued, %{label: ^label} = job}
+        job
+      end
+
+    lines = ["Make the smallest change", "Fix the root cause", "name two different hypotheses"]
+
+    for {job, line} <- Enum.zip(jobs, lines) do
+      assert {:claude, prompt, budget_usd: 1.0} = job.fixer
+      assert prompt =~ line
+      assert prompt =~ "TestSmoke in ./."
+      assert prompt =~ "flyctl writes HAR files with mode 0644."
+      assert job.test == %{test: "TestSmoke", package: ".", diff: @test_diff}
+      assert job.timeout == :timer.minutes(40)
+    end
+
+    assert Enum.map(jobs, & &1.strategy) == ["smallest change", "root cause", "two hypotheses"]
+  end
+
+  test "approve: only a run waiting for review, and only once",
+       %{run: run, enqueue: enqueue} = ctx do
+    assert Gate.approve(run.id, enqueue: enqueue) == :unchanged
+
+    in_review(ctx)
+    assert {:ok, "attempting"} = Gate.approve(run.id, enqueue: enqueue)
+    assert Gate.approve(run.id, enqueue: enqueue) == :unchanged
+    assert Gate.reject(run.id) == :unchanged
+  end
+
+  test "approve: with the controller down, nothing is queued and the test waits for review again",
+       %{run: run} = ctx do
+    in_review(ctx)
+
+    assert Gate.approve(run.id, enqueue: fn _job -> exit(:noproc) end) == {:error, :not_queued}
+
+    stored = Repo.get!(Run, run.id)
+    assert %{state: "repro_review", attempt_count: 1} = stored
+    refute Map.has_key?(stored.repro, "approved_at")
+  end
+
+  test "a gate run settles into judging when a fix passes the checks",
+       %{run: run, worker: worker} = ctx do
+    approved(ctx)
+    attempt!(run, worker, "A", %{diff: "fix A", evidence: fix_evidence("passes", true)})
+    attempt!(run, worker, "B", %{diff: "fix B", evidence: fix_evidence("passes", false)})
+    attempt!(run, worker, "C", %{state: "failed", error: "fix: error_max_budget_usd"})
+
+    assert Runs.settle(run.id, []) == {:ok, "judging"}
+  end
+
+  test "a gate run where no fix passes the checks fails, with each fix's verdict",
+       %{run: run, worker: worker} = ctx do
+    approved(ctx)
+    attempt!(run, worker, "A", %{diff: "fix A", evidence: fix_evidence("fails", true)})
+    attempt!(run, worker, "B", %{diff: "fix B", evidence: fix_evidence("passes", false)})
+    attempt!(run, worker, "C", %{state: "failed", error: "fix: error_max_budget_usd"})
+
+    assert Runs.settle(run.id, []) == {:ok, "failed"}
+
+    assert Repo.get!(Run, run.id).error ==
+             "no fix passed the checks (A: test still fails, B: edited the test, C failed)"
+  end
+
+  # Step 6: a person chooses a fix, and it is replayed on a clean worker.
+  @code_fix "diff --git a/sftp.go b/sftp.go\n--- a/sftp.go\n+++ b/sftp.go\n@@ -1 +1 @@\n-old\n+new\n"
+
+  defp judging(%{run: run, worker: worker} = ctx) do
+    approved(ctx)
+    attempt!(run, worker, "A", %{diff: @code_fix, evidence: fix_evidence("passes", true)})
+    attempt!(run, worker, "B", %{diff: @code_fix, evidence: fix_evidence("passes", true)})
+    attempt!(run, worker, "C", %{diff: @code_fix, evidence: fix_evidence("fails", true)})
+    {:ok, "judging"} = Runs.settle(run.id, [])
+  end
+
+  test "choose: only a fix that passed; its code is replayed on a clean worker",
+       %{run: run, enqueue: enqueue} = ctx do
+    judging(ctx)
+
+    assert Gate.choose(run.id, "C", enqueue: enqueue) == {:error, :not_qualified}
+    assert Gate.choose(run.id, "B", enqueue: enqueue) == {:ok, "B"}
+    assert %{state: "judging", winner_label: "B"} = Repo.get!(Run, run.id)
+
+    assert_received {:enqueued,
+                     %{label: "W", fixer: {:replay, @code_fix}, test: %{test: "TestSmoke"}} = job}
+
+    assert job.timeout == :timer.minutes(30)
+    assert Gate.choose(run.id, "A", enqueue: enqueue) == :unchanged
+  end
+
+  test "a replay that passes moves the run to fix review with its winner",
+       %{run: run, worker: worker, enqueue: enqueue} = ctx do
+    judging(ctx)
+    {:ok, "B"} = Gate.choose(run.id, "B", enqueue: enqueue)
+    attempt!(run, worker, "W", %{diff: @code_fix, evidence: fix_evidence("passes", true)})
+
+    assert Gate.advance(run.id, [], enqueue) == {:ok, "fix_review"}
+    assert %{state: "fix_review", winner_label: "B", error: nil} = Repo.get!(Run, run.id)
+  end
+
+  test "a replay that fails sends the run back to choosing, with the reason",
+       %{run: run, worker: worker, enqueue: enqueue} = ctx do
+    judging(ctx)
+    {:ok, "B"} = Gate.choose(run.id, "B", enqueue: enqueue)
+    attempt!(run, worker, "W", %{diff: @code_fix, evidence: fix_evidence("fails", true)})
+
+    assert Gate.advance(run.id, [], enqueue) == {:ok, "judging"}
+
+    assert %{
+             state: "judging",
+             winner_label: nil,
+             error: "replay of B failed: the approved test fails on a clean replay"
+           } = Repo.get!(Run, run.id)
+  end
+
+  test "choose: with the controller down nothing is chosen; a restart mid-replay sends it back",
+       %{run: run, enqueue: enqueue} = ctx do
+    judging(ctx)
+
+    assert Gate.choose(run.id, "B", enqueue: fn _job -> exit(:noproc) end) ==
+             {:error, :not_queued}
+
+    assert %{winner_label: nil} = Repo.get!(Run, run.id)
+
+    {:ok, "B"} = Gate.choose(run.id, "B", enqueue: enqueue)
+    Gate.recover_after_restart()
+
+    assert %{
+             state: "judging",
+             winner_label: nil,
+             error: "harness restarted during the replay of B"
+           } = Repo.get!(Run, run.id)
+  end
 end
