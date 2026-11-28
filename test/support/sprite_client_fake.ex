@@ -94,14 +94,23 @@ defmodule Atavachron.SpriteClient.Fake do
     end
   end
 
+  @doc "Makes checkpoint deletes fail with `reason`, deleting nothing; nil makes them work again."
+  def fail_deletes(reason), do: Agent.update(__MODULE__, &Map.put(&1, :fail_deletes, reason))
+
   @impl true
   def delete_checkpoint(worker, id) do
     record({:delete_checkpoint, worker, id})
 
-    Agent.update(__MODULE__, fn s ->
-      remove = &Enum.reject(&1, fn checkpoint -> checkpoint.id == id end)
-      %{s | checkpoints: Map.update(s.checkpoints, worker, [], remove)}
-    end)
+    case Agent.get(__MODULE__, &Map.get(&1, :fail_deletes)) do
+      nil ->
+        Agent.update(__MODULE__, fn s ->
+          remove = &Enum.reject(&1, fn checkpoint -> checkpoint.id == id end)
+          %{s | checkpoints: Map.update(s.checkpoints, worker, [], remove)}
+        end)
+
+      reason ->
+        {:error, reason}
+    end
   end
 
   @impl true

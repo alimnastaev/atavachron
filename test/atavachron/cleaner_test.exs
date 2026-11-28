@@ -53,4 +53,23 @@ defmodule Atavachron.CleanerTest do
     assert result == {:error, :not_found}
     assert log =~ "clean atavachron-worker-b: failed at find (not_found)"
   end
+
+  test "a leftover that can't be deleted doesn't stop the worker; the next cleaning deletes it" do
+    {:ok, _} = Workers.register(@worker, @baseline, @sha)
+    base = Fake.add_checkpoint(@worker, @baseline)
+    Fake.fail_deletes(:timeout)
+
+    {result, log} = with_log(fn -> Cleaner.clean(@worker) end)
+
+    assert result == :ok
+    assert log =~ "clean #{@worker}: pre-restore checkpoint not deleted (v2: timeout)"
+    assert Fake.policy(@worker) == Firewall.rules()
+
+    assert {:ok, [%{comment: "pre-restore " <> _}, %{id: ^base}]} =
+             SpriteClient.list_checkpoints(@worker)
+
+    Fake.fail_deletes(nil)
+    assert Cleaner.clean(@worker) == :ok
+    assert {:ok, [%{id: ^base}]} = SpriteClient.list_checkpoints(@worker)
+  end
 end

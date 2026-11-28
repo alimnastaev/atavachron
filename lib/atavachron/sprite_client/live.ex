@@ -73,13 +73,19 @@ defmodule Atavachron.SpriteClient.Live do
     end)
   end
 
-  # Undocumented in the API spec, but returns 204 (see NOTES.md).
+  # Undocumented in the API spec; answers 2xx (see NOTES.md). Since Nov 28 it can
+  # answer after more than 15 s (Req's default wait) while the delete still
+  # happens, so wait as long as for the other checkpoint calls.
   @impl true
   def delete_checkpoint(worker, id) do
-    case Req.delete(url([worker, "checkpoints", id]), auth: {:bearer, token()}) do
+    case Req.delete(url([worker, "checkpoints", id]),
+           auth: {:bearer, token()},
+           retry: false,
+           receive_timeout: @checkpoint_timeout
+         ) do
       {:ok, %{status: status}} when status in 200..299 -> :ok
       {:ok, %{status: status}} -> {:error, {:http, status}}
-      {:error, exception} -> {:error, Exception.message(exception)}
+      {:error, exception} -> {:error, exception}
     end
   end
 
