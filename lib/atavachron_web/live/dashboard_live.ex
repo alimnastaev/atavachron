@@ -326,8 +326,12 @@ defmodule AtavachronWeb.DashboardLive do
   defp recent_runs, do: Repo.all(from r in Run, order_by: [desc: r.id], limit: @runs_shown)
 
   # What Draft PR would send, for each run waiting for it, shown before anyone clicks.
-  defp drafts(runs),
-    do: for(r <- runs, r.state == "fix_review", into: %{}, do: {r.id, Draft.plan(r.id)})
+  # Smoke and dry runs also end in "fix_review", but with no chosen fix: no card for them.
+  defp drafts(runs) do
+    for r <- runs, r.state == "fix_review" and is_binary(r.winner_label), into: %{} do
+      {r.id, Draft.plan(r.id)}
+    end
+  end
 
   # Runs waiting for a person to choose a fix, each with its latest A, B and C.
   defp choosing do
@@ -388,14 +392,26 @@ defmodule AtavachronWeb.DashboardLive do
   defp run_label(%{state: "attempting"}), do: "trying fixes"
   defp run_label(%{state: "judging", winner_label: w}) when is_binary(w), do: "replaying #{w}"
   defp run_label(%{state: "judging"}), do: "choose a fix"
-  defp run_label(%{state: "fix_review", winner_label: w}), do: "fix chosen: #{w}"
+
+  defp run_label(%{state: "fix_review", winner_label: w}) when is_binary(w),
+    do: "fix chosen: #{w}"
+
+  defp run_label(%{state: "fix_review", issue_number: 0}), do: "passed"
+  defp run_label(%{state: "fix_review"}), do: "diff to read"
   defp run_label(%{state: "pr_drafted"}), do: "draft PR opened"
   defp run_label(%{state: state}), do: String.replace(state, "_", " ")
 
-  defp run_class(state) when state in ~w(reproducing attempting judging), do: "badge-info"
-  defp run_class(state) when state in ~w(repro_review fix_review), do: "badge-warning"
-  defp run_class("pr_drafted"), do: "badge-success"
-  defp run_class("failed"), do: "badge-error"
+  # A smoke run that ends with a change has done its job.
+  defp run_class(%{state: "fix_review", issue_number: 0}), do: "badge-success"
+
+  defp run_class(%{state: state}) when state in ~w(reproducing attempting judging),
+    do: "badge-info"
+
+  defp run_class(%{state: state}) when state in ~w(repro_review fix_review),
+    do: "badge-warning"
+
+  defp run_class(%{state: "pr_drafted"}), do: "badge-success"
+  defp run_class(%{state: "failed"}), do: "badge-error"
   defp run_class(_ended), do: "badge-ghost"
 
   # A fix attempt's approach and what the checks found, in words.
@@ -654,7 +670,7 @@ defmodule AtavachronWeb.DashboardLive do
                 #{run.issue_number}
               </a>
               <span class="truncate max-w-md">{run.issue_title}</span>
-              <span class={["badge badge-sm", run_class(run.state)]}>{run_label(run)}</span>
+              <span class={["badge badge-sm", run_class(run)]}>{run_label(run)}</span>
               <a
                 :if={run.pr_url}
                 href={run.pr_url}
@@ -712,7 +728,11 @@ defmodule AtavachronWeb.DashboardLive do
               </div>
             </div>
 
-            <div :if={run.state == "fix_review"} id={"draft-#{run.id}"} class="card bg-base-200">
+            <div
+              :if={Map.has_key?(@drafts, run.id)}
+              id={"draft-#{run.id}"}
+              class="card bg-base-200"
+            >
               <div class="card-body gap-3 p-4">
                 <%= case @drafts[run.id] do %>
                   <% {:ok, plan} -> %>

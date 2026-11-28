@@ -479,4 +479,27 @@ defmodule AtavachronWeb.DashboardLiveTest do
     assert html =~ "draft PR opened"
     refute has_element?(view, "#draft-#{drafted.id}")
   end
+
+  # Smoke runs end in "fix_review" too, but with no chosen fix: no Draft PR card.
+  test "a smoke run that made its change shows as passed, with no Draft PR card",
+       %{conn: conn} do
+    run =
+      %Run{}
+      |> Run.changeset(%{
+        issue_number: 0,
+        issue_title: "smoke test",
+        issue_url: @url,
+        upstream_sha: "3c7f64a2740792d4bf5d30f91a8772ad22120c1f",
+        state: "fix_review"
+      })
+      |> Atavachron.Repo.insert!()
+
+    {:ok, view, html} = live(conn, ~p"/")
+    row = view |> element("#run-#{run.id}") |> render()
+
+    assert row =~ "passed"
+    refute row =~ "fix chosen"
+    refute has_element?(view, "#draft-#{run.id}")
+    refute html =~ "Can&#39;t draft a pull request"
+  end
 end
