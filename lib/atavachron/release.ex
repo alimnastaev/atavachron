@@ -11,6 +11,8 @@ defmodule Atavachron.Release do
   # against. Change this list when a worker or its baseline changes.
   @workers [
     {"atavachron-worker-a", "atavachron baseline flyctl 3c7f64a sealed",
+     "3c7f64a2740792d4bf5d30f91a8772ad22120c1f"},
+    {"atavachron-worker-b", "atavachron baseline flyctl 3c7f64a sealed",
      "3c7f64a2740792d4bf5d30f91a8772ad22120c1f"}
   ]
 

@@ -235,3 +235,127 @@
 - W passes: `fix_review` with the winner. W fails: back to "choose a fix", with the reason. A restart mid-replay also goes back to choosing.
 - Why: step 5's checks ran on the worker where the fix was written, and a fix session could change files those checks rely on. The replay's checks are what a PR rests on, and they cost no AI.
 - Trade-off: a replay (and the PR) carries only non-test .go changes; tests a fix added are left out and listed on the card. Future: ship a fix's own new tests after a separate check.
+
+## Nov 28: readable diffs
+
+- `AtavachronWeb.CodeView.diff/1` shows every diff GitHub style: added lines green, removed red, hunk headers blue, file headers bold. Lines of .go files are split into Go tokens (keywords, strings, comments, numbers, builtins) by one regex.
+- Safety: every class comes from our code and every piece of text is escaped by HEEx; no JavaScript highlighter, no HTML from the diff. Chosen over a JS library (highlight.js) for that reason, and because it's testable.
+- Trade-off: the highlighter works line by line, so a raw string or comment that spans lines is coloured only where it starts. Claude's summaries are still shown as plain text (a safe bold/code-only formatter is the future improvement; a full Markdown renderer would load images from untrusted text).
+
+## Nov 28: no scroll boxes, stacked fixes, formatted summaries
+
+- No vertical scroll boxes on the page: diffs, the bug report body and the failure show at full height, and long lines wrap. Folds (`<details>`) hide things instead. Why: reading is the job on review screens; a box you scroll inside fights it.
+- Choose a fix: A, B and C are stacked full width instead of three columns. Each card has one header line (label, approach, size, cost, checks, Choose), then the summary, then the diff, unfolded. Why: a third of the screen is too narrow for Go; side by side suits short facts, and the header line keeps those. The approach is no longer repeated in the checks line.
+- `AtavachronWeb.Prose` formats Claude's summaries: paragraphs, headings, bullet and numbered lists, fenced code, **bold** and `code`, parsed by our code. No links, images or HTML, so untrusted text can't make the page load anything or point anywhere. Classes come from our code; HEEx escapes the text. `phx-no-format` keeps `mix format` from adding whitespace between inline spans.
+- Trade-offs: the page is long while a run waits for a choice, and a diff you fold may unfold again when the page refreshes. Recent attempts still show raw output: it's the log, and script output isn't Markdown. Numbered items keep their own numbers.
+
+## Nov 28: worker-a broken by a slow checkpoint delete
+
+- After both deploys, every cleaning of worker-a restored fine (about 70 s) and then failed at `delete_pre_restore`, 3 times in a row, so the controller marked worker-a broken. W (the replay of B on run 10) stayed queued with nothing to run on.
+- Why: `Live.delete_checkpoint` used Req's default 15 s wait. Sprites' DELETE now answers later than that but still deletes: `sprite checkpoint list` showed no leftovers, and every failure came about 15 s after the restore. The log said "unrecognised" because `describe/1` didn't know our own `{checkpoint_id, reason}` shape (and the reason was a string).
+- Fix: wait up to 2 minutes (`@checkpoint_timeout`), return the exception so the log shows its module and reason, and `describe/1` handles `{id, reason}`. The delete is best effort: it runs after the firewall is armed and read back, so a failure is a warning, never a broken worker; the next cleaning deletes every leftover. Find, restore and firewall still fail closed.
+- Lessons: a housekeeping step must never be able to take the only worker offline, and the log helper must cover every error shape we create ourselves.
+- Trade-off: if deletes keep failing, leftovers pile up (an old attempt's files, never a credential; storage cost). Future: show the leftover count on the dashboard.
+
+## Nov 28: step 7b1, drafting a PR in the fork (no button yet)
+
+- `Atavachron.Draft.draft/1`: checks the bug report's linked PRs again, rebuilds the files with `Patch` from flyctl's originals (`Atavachron.Upstream`, public GitHub, read-only) and the two reviewed diffs, then writes through `Atavachron.Fork`, the only GitHub writer (`github-fork` connector): base branch at the run's commit, blobs (GitHub's hash must equal ours), tree, one commit (author atavachron, date fixed to W's finish, so a retry makes the same commit), branch, draft PR. The run becomes "pr_drafted" with the link.
+- Retries: an existing branch is reused only if its commit has the same tree on the same parent (this also covers a commit GitHub signed); an open PR from the branch is reused, including one another click opened at the same moment. A branch holding anything else is never overwritten.
+- Before any write, the connector must reach `alimnastaev/flyctl`, marked as a fork.
+- The PR text never links to superfly/flyctl (GitHub would add an event to the issue, or notify someone): the issue is written as code, `@` and `#` are dropped from the title, and Claude's summary sits in a fence longer than any backtick run inside it. It says what wasn't proved, including a test that reads flyctl's source (a `go/parser` or `go/ast` import), detected automatically.
+- Tested against a fake GitHub: the whole path, a PR on the bug report appearing meanwhile, a changed upstream file, retry reuse, a branch holding another change, the wrong connector, runs not ready, the text.
+
+## Nov 28: step 7b2, the Draft PR button
+
+- A run in "fix chosen" shows a card: the PR's title and body exactly as they will be sent, the change (the approved test, then the fix's code), and Draft PR. The click runs `Draft.draft/1` as a LiveView async task (GitHub takes seconds; the page keeps updating), one at a time. Success shows a link on the run ("draft PR opened"); a failure shows the reason in plain words.
+- Trade-off: closing the page mid-draft stops the task; trying again is safe, because existing branches and PRs holding the same change are reused.
+- Lesson: a URL right before `}` or `)` in code pasted from the chat gets a backslash inserted; it broke draft_test.exs in 7 places. URLs now live in module attributes.
+- First live click (run 10): stopped before any write with HTTP 406 from the Sprites gateway's connector list, because `Fork` sent GitHub's `Accept` header there too. GitHub's headers now go only to GitHub, the message names the gateway, and the fake gateway in the tests answers 406 to that header like the real one.
+
+## Nov 28: pitch, disclosure and Fly's privileges policy
+
+**Pitch.** Three layers: the product (a flyctl bug report becomes a fix PR a maintainer
+can trust), a fix to Fly's own code (PR 2, a bug open since May 2024), and a field report
+on Sprites with evidence. No related-work section. The time left goes to writing first.
+
+**Findings re-checked against Fly's docs.**
+- The API socket is a documented feature: Fly's docs show programs inside a Sprite using
+  `/.sprite/api.sock` for tasks and for creating, listing and restoring checkpoints. Not
+  a finding. It is why the seal covers it: code that reaches it could save a checkpoint
+  under the baseline's name. Two defenses: the seal covers the socket, and
+  `find_checkpoint` refuses two matches.
+- The exec PATH starting with `~/.local/bin` is a sharp edge, not a Fly bug. Calling
+  programs by absolute path is the standard fix.
+- A restore dropping the network policy may be a real gap: Fly presents restore as the
+  undo button for agent mistakes and doesn't mention the policy. The cleaner re-arms the
+  firewall and reads it back after every restore.
+
+**Disclosure.** The restore finding, with the PATH one as a footnote, goes to
+security@fly.io before the repo is public. Public text describes our fixes and doesn't
+call it a Fly bug unless Fly confirms it.
+
+**Fly's privileges policy** (`/v1/sprites/{name}/policy/privileges`, spec 0.1.70):
+`profile` (`minimal`, `standard` or `privileged`; empty means unrestricted),
+`noNewPrivileges` and `devices`. It is set from outside for the whole Sprite, so a bug in
+atavachron can't skip it. The spec doesn't say what each profile keeps, whether it
+survives a restore, or whether it touches the socket. Our seal needs CAP_SYS_ADMIN for a
+moment (`unshare --mount`, covering the socket), so `minimal` could break it. Test it on
+worker-b before registering: set minimal plus noNewPrivileges, probe unsealed and sealed,
+restore, read back, then decide.
+
+## Nov 28: worker-b rebuilt and registered
+
+- `setup_worker.sh` rebuilt worker-b after the stuck restore: the seal holds (CapEff 0,
+  NoNewPrivs 1, sudo blocked), the full suite passes sealed (79 ok), the repo is clean at
+  3c7f64a, and the baseline is v2.
+- Claude runs from `/home/sprite/.local/bin/claude`, in the user-writable folder. That is
+  fine: it runs after the guard drops every power, and every cleaning restores the
+  baseline. The rule covers what runs before the drop.
+- The laptop's `sprite exec` turned the absolute path `/home/sprite/.local/bin/claude`
+  into `/home/sprite//home/sprite/.local/bin/claude` ("not found"), while `/usr/bin`
+  paths worked. Going through `/bin/sh -c` avoids it. The harness calls the API
+  directly and is unaffected.
+- `Atavachron.Release` registers worker-a and worker-b. Concurrency goes to 2: fixes A
+  and B run side by side, and C runs after the first cleaning.
+- The backslashes that appeared before `}` and `)` in pasted code came from zsh's
+  url-quote-magic, not from the chat.
+
+## Nov 28: Fly's privileges policy, tested on worker-b
+
+Tested before registering worker-b, from the laptop with `sprite api` and `sprite exec`.
+
+- Before: privileges `{}`, network rules `[]`.
+- `minimal` plus `noNewPrivileges`: applies at once to new exec sessions. CapEff `4fb`,
+  8 capabilities (CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID,
+  NET_BIND_SERVICE). NoNewPrivs 1, sudo blocked, API socket open (HTTP 200). The seal:
+  `unshare: unshare failed: Operation not permitted`.
+- `standard` plus `noNewPrivileges`: CapEff `a80425fb`, exactly Docker's default 14
+  capabilities. Sudo blocked. The seal fails the same way.
+- Neither level includes SYS_ADMIN, which the seal needs for `unshare --mount` and to
+  cover the socket, so Fly's policy and our guard can't be stacked as built. Decision:
+  our guard only. Future: a guard built in a user namespace, so both can run.
+- Restore under `standard`: restoring the baseline stayed in "filesystem transition" for
+  over 10 minutes (normally about 1). The Sprite stayed `cold`, checkpoint calls timed
+  out (request ids 7433aaf4-e89b-4f0e-a089-c95d00c22499 and
+  b57f661e-a1fb-4c4e-823e-71154745ce0b), and the policy API answered "Service
+  temporarily unavailable during filesystem transition", so the setting couldn't be
+  removed. Seen once; cause unknown. `sprite destroy` still worked. Worker-b
+  (sprite-d2c2dbb2-8c38-4d45-8a9f-5ef4cf16ce60) was destroyed and rebuilt with
+  `setup_worker.sh`.
+- Lesson: try a privileges policy only on a worker you can rebuild, never on a
+  registered one.
+
+## Nov 28: two workers, smoke tests, and slow restores on worker-a
+
+- Script smoke: runs 11 and 12 ran at the same time, one on each worker; both finished.
+- Claude smoke: runs 13 (worker-a) and 14 (worker-b, $0.028). Told not to run any
+  commands, Claude ran one read-only command anyway and said so. Instructions are not a
+  boundary; the seal is.
+- Restoring the same baseline: worker-b (new today) takes 20 to 27 s, a whole cleaning 21
+  to 43 s. Worker-a (4 days old) takes 56 to 109 s, a whole cleaning 82 to 172 s, once
+  341 s, and one restore timed out after 331 s. Worker-a's leftover checkpoints were
+  numbered up to v99, but it holds only 2 checkpoints (6 with automatic ones), so the
+  number of checkpoints isn't the cause. Unknown: its age or history, its host, or its
+  baseline's size.
+- Bug: smoke runs end in "fix_review" like real runs, so the Runs list showed "fix
+  chosen:" with no label, and a Draft PR card with an error.
