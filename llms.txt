@@ -1,0 +1,42 @@
+# atavachron
+
+> An Elixir/Phoenix harness on Fly.io Sprites that takes a bug report for flyctl (Fly.io's CLI),
+> has Claude write one failing Go test that proves the bug before any fix, tries three sandboxed
+> fixes against that test, and opens a draft pull request in a fork once a person has approved the
+> test and chosen the fix. Built for Fly.io Hacksgiving 2026.
+
+Terms used everywhere in this repository: a run is one bug report going through the pipeline; an
+attempt is one job on one worker Sprite. R = Claude writes one failing test; V = code runs it 3
+times on a clean Sprite; A, B, C = three fixes (smallest change, root cause, two hypotheses);
+W = the chosen fix replayed alone on a clean Sprite, with no AI. Run states, in order: reproducing,
+repro_review, attempting, judging, fix_review, pr_drafted; or cannot_reproduce, or failed.
+
+Writes go only to draft PRs in alimnastaev/flyctl; nothing is posted to superfly/flyctl. Worker
+Sprites hold no credentials: the Sprites connector gateway adds them.
+
+## Docs
+
+- [README](https://github.com/alimnastaev/atavachron/blob/main/README.md): facts, results, the pipeline, run states, architecture, safety model, glossary and a map of the code
+- [SECURITY.md](https://github.com/alimnastaev/atavachron/blob/main/SECURITY.md): reporting, what the design promises, the Rule of Two check, the security sources, and the Sprites behaviour reported to Fly.io
+- [NOTES.md](https://github.com/alimnastaev/atavachron/blob/main/NOTES.md): the build log, day by day, with measurements, costs and mistakes
+- [docs/DESIGN.md](https://github.com/alimnastaev/atavachron/blob/main/docs/DESIGN.md): the design plan and its 75 decisions, each with why and what was rejected
+
+## Code
+
+- [lib/atavachron/gate.ex](https://github.com/alimnastaev/atavachron/blob/main/lib/atavachron/gate.ex): a run's life: R, V, approve, choose, replay
+- [lib/atavachron/repro.ex](https://github.com/alimnastaev/atavachron/blob/main/lib/atavachron/repro.ex): code's checks on R's test and on each fix
+- [lib/atavachron/admission.ex](https://github.com/alimnastaev/atavachron/blob/main/lib/atavachron/admission.ex): the admission controller: concurrency limit, queue, running set, worker states
+- [lib/atavachron/attempt.ex](https://github.com/alimnastaev/atavachron/blob/main/lib/atavachron/attempt.ex): one try of one attempt on a leased worker
+- [lib/atavachron/issues.ex](https://github.com/alimnastaev/atavachron/blob/main/lib/atavachron/issues.ex): intake, the only way bug-report text enters the harness
+- [lib/atavachron/prompts.ex](https://github.com/alimnastaev/atavachron/blob/main/lib/atavachron/prompts.ex): the fixed prompt templates
+- [lib/atavachron/sealed.ex](https://github.com/alimnastaev/atavachron/blob/main/lib/atavachron/sealed.ex): the sealed command line every worker command runs under
+- [lib/atavachron/cleaner.ex](https://github.com/alimnastaev/atavachron/blob/main/lib/atavachron/cleaner.ex): restoring a worker to its baseline and re-arming its firewall
+- [lib/atavachron/draft.ex](https://github.com/alimnastaev/atavachron/blob/main/lib/atavachron/draft.ex): the draft PR's text and the drafting steps
+- [lib/atavachron/fork.ex](https://github.com/alimnastaev/atavachron/blob/main/lib/atavachron/fork.ex): the only code that writes to GitHub
+- [lib/atavachron_web/live/dashboard_live.ex](https://github.com/alimnastaev/atavachron/blob/main/lib/atavachron_web/live/dashboard_live.ex): the dashboard
+
+## Optional
+
+- [AGENTS.md](https://github.com/alimnastaev/atavachron/blob/main/AGENTS.md): Phoenix's guidelines for coding agents working on this app
+- [test/support/sprite_client_fake.ex](https://github.com/alimnastaev/atavachron/blob/main/test/support/sprite_client_fake.ex): the fake Sprite client the offline tests run against
+- [priv/worker/sealed/main.go](https://github.com/alimnastaev/atavachron/blob/main/priv/worker/sealed/main.go): the root-owned guard built on each worker

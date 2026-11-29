@@ -1,6 +1,7 @@
 # Notes
 
 ## Nov 24: question 1, Sprites Elixir SDK spike
+
 - Passed: create, exec, streamed exec (ticks ~1 s apart), checkpoint, restore
 - Timings: create 0.5–1.6 s, exec 0.3–0.4 s, checkpoint 0.3–0.5 s, restore 1.7–2.0 s, first exec after restore ~0.3 s
 - SDK docs bug: spawn messages carry %{ref: ref}, not the command struct
@@ -9,6 +10,7 @@
 - cowlib: SDK pins ~> 2.19.0; 2.22.0 fixes all four advisories; override works with gun 2.8.0
 
 ## Nov 24: questions 3 and 4, gateway tests from inside the atavachron Sprite
+
 - Anthropic connector: plain Messages call and `claude -p` (ANTHROPIC_BASE_URL = gateway, dummy key) both worked on Haiku 5.5; no key on the Sprite
 - GitHub: fine-grained token (alimnastaev/flyctl only, contents + PRs, expires Dec 1) in a custom connector
 - Reads: fork 200, upstream issues 200, private atavachron repo 404
@@ -32,7 +34,7 @@
 - Baseline v7 "atavachron baseline flyctl 3c7f64a sealed", created in 436 ms. Restore through the
   SDK: ~24 s (the ~2 s earlier was the tiny spike Sprite). After it, repo and home are clean and
   the suite takes 44 s, only `doc` re-running.
-- An API restore creates a "pre-restore <timestamp>" checkpoint (v8). Neither SDK can delete and
+- An API restore creates a "pre-restore \<timestamp>" checkpoint (v8). Neither SDK can delete and
   the REST docs list no delete, but `DELETE /v1/sprites/{name}/checkpoints/{id}` returns 204.
   Deleted v8 and the old v3.
 - zsh's url-quote-magic escapes `;` after a pasted URL: quote URLs in commands.
@@ -96,7 +98,7 @@
 - Proof: run 12 (Claude smoke) cost $0.058 on the dashboard and $0.06 in the atavachron workspace.
 - The home Sprite is `atavachron` with the label `role:home`. Home-only connectors use that label, never a name prefix.
 - New gateway URL, the old one is gone:
-  https://api.sprites.dev/v1/gateway/anthropic/hV4XWILpESvpSqG9sUbZbw
+  <https://api.sprites.dev/v1/gateway/anthropic/hV4XWILpESvpSqG9sUbZbw>
 
 ## Nov 25 (night): P0 step 2, the worker firewall
 
@@ -143,7 +145,7 @@
 - Flaky test found: AdmissionTest crash/retry, about 1 in 60 runs. The controller
   monitors after start_child, so an instant crash reads as noproc. Fixed in the test
   with :sys.get_state/1; production impact is a reason label only.
-- Laptop token 1169a3bb: its value was never in shell history or profiles; moved to
+- The laptop's token: its value was never in shell history or profiles; moved to
   the macOS Keychain (atavachron-laptop), loaded only for live debugging.
 - Tests: 89 passed, 5 excluded.
 
@@ -272,13 +274,10 @@
 - Lesson: a URL right before `}` or `)` in code pasted from the chat gets a backslash inserted; it broke draft_test.exs in 7 places. URLs now live in module attributes.
 - First live click (run 10): stopped before any write with HTTP 406 from the Sprites gateway's connector list, because `Fork` sent GitHub's `Accept` header there too. GitHub's headers now go only to GitHub, the message names the gateway, and the fake gateway in the tests answers 406 to that header like the real one.
 
-## Nov 28: pitch, disclosure and Fly's privileges policy
-
-**Pitch.** Three layers: the product (a flyctl bug report becomes a fix PR a maintainer
-can trust), a fix to Fly's own code (PR 2, a bug open since May 2024), and a field report
-on Sprites with evidence. No related-work section. The time left goes to writing first.
+## Nov 28: findings, disclosure and Fly's privileges policy
 
 **Findings re-checked against Fly's docs.**
+
 - The API socket is a documented feature: Fly's docs show programs inside a Sprite using
   `/.sprite/api.sock` for tasks and for creating, listing and restoring checkpoints. Not
   a finding. It is why the seal covers it: code that reaches it could save a checkpoint
@@ -290,9 +289,9 @@ on Sprites with evidence. No related-work section. The time left goes to writing
   undo button for agent mistakes and doesn't mention the policy. The cleaner re-arms the
   firewall and reads it back after every restore.
 
-**Disclosure.** The restore finding, with the PATH one as a footnote, goes to
-security@fly.io before the repo is public. Public text describes our fixes and doesn't
-call it a Fly bug unless Fly confirms it.
+**Disclosure.** The restore finding, with the PATH one as a footnote, went privately to
+<security@fly.io> on Nov 29, before the repo was public. Public text describes our fixes and
+doesn't call it a Fly bug unless Fly confirms it.
 
 **Fly's privileges policy** (`/v1/sprites/{name}/policy/privileges`, spec 0.1.70):
 `profile` (`minimal`, `standard` or `privileged`; empty means unrestricted),
@@ -370,6 +369,7 @@ Tested before registering worker-b, from the laptop with `sprite api` and `sprit
 ## Nov 28: a checkpoint carries its network policy
 
 Tested on worker-b with the harness paused (concurrency 0):
+
 - Rules before: allow api.sprites.dev, deny everything else.
 - Checkpoint v10 taken with those rules ("policy test: taken with rules").
 - Rules changed to three (added allow example.org); read back three.
@@ -389,6 +389,7 @@ Tested on worker-b with the harness paused (concurrency 0):
 ## 2026-11-28 (evening): PR text, flyctl's CI on the fork, run 15, a clean slate
 
 ### Draft PR text (3 commits)
+
 - Draft PRs follow flyctl's `.github/pull_request_template.md`, which its AGENTS.md asks agents
   to fill in: Change Summary (What and Why; How, with Claude's description in a code block;
   Related to, written as code), the Documentation checklist, How it was checked, Not checked.
@@ -398,81 +399,14 @@ Tested on worker-b with the harness paused (concurrency 0):
 - Web addresses in untrusted titles are broken up: a link to an upstream issue would add an
   event to that issue.
 - Title: making a person type it on every PR was tried and dropped the same evening (it slowed
-  the one step a person must do). It now starts as "Fix: <bug report title>" with n/a ticked;
+  the one step a person must do). It now starts as "Fix: \<bug report title>" with n/a ticked;
   both can be changed, and the preview (now with the commit message) follows.
 - Gap: the bug report's title can promise more than the fix does. #2521 says "no internal port
   or protocol", but the fix checks only internal_port, so run 16 needed a typed title. Next: the
   fix prompt asks Claude for a title line describing its own change.
 
 ### flyctl's CI on the fork
-- Actions enabled on alimnastaev/flyctl. On: Checks (pre-commit, golangci-lint v2.15.0),
-  CI - Dev (`make test` on Linux, macOS, Windows), CI (`go generate` diff, started by hand) and
-  Test. Disabled: both auto-release workflows, Build & Release, Build, Preflight Tests, Preflight
-  Tests Cleanup (Fly's secrets or large runner, or releases in the fork).
-- To confirm: workflow token set to read-only. CI runs Claude-written code, and checkout leaves
-  the token in the git config.
-- PR #6 (run 10, #3577): CI - Dev passed in 7m 6s, flyctl's whole unit suite on three operating
-  systems. Checks failed: golangci-lint nlreturn ("return with no blank line before") at
-  `sftp.go:991` and `sftp_command_flag_test.go:43`. Left as is: Draft PR sends exactly the
-  files that were tested, and fixing lint by hand isn't the harness's job. Next: golangci-lint
-  in the worker baseline, run before the replay.
-- PR #7 (run 16, #2521): title typed by a person, "Reject fly.toml services that have no
-  internal_port". CI result: (fill in).
-- `go generate` (the CI workflow, by hand): not run yet.
-- Local lint on the laptop abandoned: golangci-lint v2.15.0 needs Go 1.27.3, and the toolchain
-  download stalled.
 
-### Runs 10 and 16 redrafted (operator step)
-- PRs #2, #3 and #4 closed and their branches deleted, then runs 10 and 16 set back from
-  pr_drafted to fix_review (pr_url cleared) with `bin/atavachron eval`, so new PRs got the new
-  text. Draft reuses an open PR, and a branch holding the same files keeps its old commit.
-
-### Run 15, start to finish
-- It had stopped as "cannot reproduce" on the abbreviated-hash false alarm fixed in 5bc54eb.
-  Re-judged with `bin/atavachron eval` (operator step, one transaction, through
-  `Gate.advance/3`): R on worker-a, V on worker-b, the same split as run 16, and the current
-  check says same change, so it moved to repro_review. No workers, no Claude calls.
-- Approved. A ($0.095), B ($0.109) and C ($0.076) all passed the checks. Reading them: A rejects
-  only when both port and protocol are missing; C's message suggests `[services.concurrency]`
-  itself is the mistake, though flyctl's own `testdata/full-reference.toml` uses it under
-  `[[services]]`; B is right but adds a protocol warning. B chosen; run 16's B stays the PR.
-- W tries 1 and 2 (02:44 UTC) failed with "seal: error" and "diff: error": both calls hung for
-  10 s. The Sprites API timed out until about 02:52 UTC (Req.TransportError timeouts; cleaning
-  worker-b failed at restore after 180 s, then at find). Restores took 60 to 190 s all evening.
-  Next: name the error's kind (atom or module) instead of "error", without its contents.
-- Choosing B again crashed twice (03:22 and 03:27 UTC): the new W job saved its row as try 1,
-  and the unique index on (run_id, label, try_number) refused it, on one worker, then the
-  other. Never exercised before: run 16's replay passed the first time.
-- Fixed ("Number a new attempt after the run's earlier tries"): a row takes the run's next
-  number for its step. The controller's own count still decides retries; the Recorder finds
-  rows by run, label and "running", never by number. Proven live: W try 3 passed. Not drafted:
-  #7 already covers #2521.
-
-### Clean slate (operator step)
-- The live database was copied to `archive-before-clean-2026-11-29.db` in the data folder
-  (`VACUUM INTO`, and the copy checked for the same number of runs), then every run and attempt
-  was deleted in one transaction. Workers and settings kept. The archive holds runs 1 to 16;
-  PRs #6 and #7 come from runs 10 and 16 in it.
-
-## 2026-11-28 (evening): PR text, flyctl's CI on the fork, run 15, a clean slate
-
-### Draft PR text (3 commits)
-- Draft PRs follow flyctl's `.github/pull_request_template.md`, which its AGENTS.md asks agents
-  to fill in: Change Summary (What and Why; How, with Claude's description in a code block;
-  Related to, written as code), the Documentation checklist, How it was checked, Not checked.
-- Nothing in the PR or the commit is about atavachron: no footer, run number, fix label, worker
-  or replay. One line says Claude wrote the test, the change and the description, and a person
-  reviewed them.
-- Web addresses in untrusted titles are broken up: a link to an upstream issue would add an
-  event to that issue.
-- Title: making a person type it on every PR was tried and dropped the same evening (it slowed
-  the one step a person must do). It now starts as "Fix: <bug report title>" with n/a ticked;
-  both can be changed, and the preview (now with the commit message) follows.
-- Gap: the bug report's title can promise more than the fix does. #2521 says "no internal port
-  or protocol", but the fix checks only internal_port, so run 16 needed a typed title. Next: the
-  fix prompt asks Claude for a title line describing its own change.
-
-### flyctl's CI on the fork
 - Actions enabled on alimnastaev/flyctl. On: Checks (pre-commit, golangci-lint v2.15.0),
   CI - Dev (`make test` on Linux, macOS, Windows), CI (`go generate` diff, started by hand) and
   Test. Disabled: both auto-release workflows, Build & Release, Build, Preflight Tests, Preflight
@@ -492,11 +426,13 @@ Tested on worker-b with the harness paused (concurrency 0):
   download stalled.
 
 ### Runs 10 and 16 redrafted (operator step)
+
 - PRs #2, #3 and #4 closed and their branches deleted, then runs 10 and 16 set back from
   pr_drafted to fix_review (pr_url cleared) with `bin/atavachron eval`, so new PRs got the new
   text. Draft reuses an open PR, and a branch holding the same files keeps its old commit.
 
 ### Run 15, start to finish
+
 - It had stopped as "cannot reproduce" on the abbreviated-hash false alarm fixed in 5bc54eb.
   Re-judged with `bin/atavachron eval` (operator step, one transaction, through
   `Gate.advance/3`): R on worker-a, V on worker-b, the same split as run 16, and the current
@@ -518,7 +454,45 @@ Tested on worker-b with the harness paused (concurrency 0):
   #7 already covers #2521.
 
 ### Clean slate (operator step)
+
 - The live database was copied to `archive-before-clean-2026-11-29.db` in the data folder
   (`VACUUM INTO`, and the copy checked for the same number of runs), then every run and attempt
   was deleted in one transaction. Workers and settings kept. The archive holds runs 1 to 16;
   PRs #6 and #7 come from runs 10 and 16 in it.
+
+## 2026-11-29: Claude's PR titles, flyctl's lint rules, and the recorded demo
+
+### Titles and lint (2780489)
+
+- A fix now ends with one line, `Title:` and a commit title for its own change (imperative, at
+  most 72 characters, saying what the change does, not what the bug report says). The Draft PR
+  card starts with it, a person can still change it, and the line is taken out of the
+  description. Without one, the title falls back to "Fix: \<bug report title>".
+- golangci-lint isn't on the workers, so R and the fixes run `gofmt -l` and `go vet` and follow
+  flyctl's `.golangci.yml` by hand, nlreturn above all (PR #6 failed lint on it).
+
+### The recorded demo, from a clean dashboard (concurrency 2, both workers)
+
+- Run 17, #3577 (`fly ssh sftp shell -C` ignored): cannot reproduce. Claude found the bug can
+  only be shown over a live SSH connection, which the sandbox doesn't have, so it wrote no test
+  and said why. $0.071.
+- Run 18, #2521 (a service with no internal port or protocol is accepted): R wrote
+  `TestValidateRejectsServiceWithoutInternalPortOrProtocol` in `internal/appconfig` ($0.046); V
+  failed it on an assertion 3 of 3; approved. A ($0.066), B ($0.076) and C ($0.091) all passed
+  the checks. B also edited a test fixture, which the replay leaves out. A was chosen, W replayed
+  it on a clean worker (passed on its first try), and Draft PR #8 opened with Claude's title,
+  "Reject services that have no internal_port during config validation". All five of flyctl's CI
+  checks passed: lint, pre-commit, and the tests on Linux, macOS and Windows. Run 18 cost $0.28
+  in Claude usage.
+- PR #7 (run 16) closed: #8 covers #2521.
+- While recording, the dashboard lost its connection ("We can't find the internet") and the
+  browser hung until it was restarted. Through the Sprites address LiveView falls back to
+  long-polling; why it drops is still open.
+
+### Before going public
+
+- The Sprites findings (a restore brings back the network policy the checkpoint was taken with;
+  the exec PATH starts with `~/.local/bin`) went privately to <security@fly.io>.
+- An API key committed in the very first commit (a comment in `mix.exs`, gone since the second)
+  was revoked, and the history was rewritten without it before the repo was made public.
+- README, SECURITY.md and an MIT license added.
