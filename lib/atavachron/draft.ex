@@ -23,8 +23,10 @@ defmodule Atavachron.Draft do
   sits in a code block.
 
   It reads as a flyctl pull request, with nothing in it about atavachron. The
-  title starts as "Fix: <the bug report's title>" and the Documentation box as
-  n/a; a person can change either on the page before clicking.
+  title starts as the one Claude wrote for its change (its summary's last
+  "Title:" line, cleaned like any untrusted text), else "Fix: <the bug
+  report's title>", and the Documentation box as n/a; a person can change
+  either on the page before clicking.
   """
   import Ecto.Query
   require Logger
@@ -114,7 +116,8 @@ defmodule Atavachron.Draft do
   (`.github/pull_request_template.md`, which its AGENTS.md asks agents to fill
   in): the change summary and the documentation checklist, then what was and
   wasn't checked. Never linkable to superfly/flyctl. `opts` holds what a person
-  changed: `:title` (else "Fix: " and the bug report's title) and `:docs` (else n/a).
+  changed: `:title` (else Claude's title for its change, else "Fix: " and the bug
+  report's title) and `:docs` (else n/a).
   """
   @spec texts(map(), map(), map(), map(), keyword()) :: %{
           title: String.t(),
@@ -126,7 +129,7 @@ defmodule Atavachron.Draft do
     n = run.issue_number
     short = String.slice(run.upstream_sha, 0, 7)
     problem = inline(run.issue_title)
-    title = title(Keyword.get(opts, :title), problem)
+    title = title(Keyword.get(opts, :title), problem, claude_title(fix.output_tail))
     docs = docs(Keyword.get(opts, :docs))
 
     changes =
@@ -164,7 +167,7 @@ defmodule Atavachron.Draft do
 
     How: #{changes}Claude wrote the test, the change and the description below; a person reviewed them.
 
-    #{fenced(fix.output_tail || "(no description)")}
+    #{fenced(description(fix.output_tail))}
 
     Related to: `superfly/flyctl##{n}`
 
@@ -326,15 +329,47 @@ defmodule Atavachron.Draft do
     end
   end
 
-  # A person's title, cleaned like any untrusted text, or the suggested one.
-  defp title(given, problem) when is_binary(given) do
-    case given |> plain() |> String.slice(0, 120) do
-      "" -> title(nil, problem)
-      clean -> clean
+  # A person's title; else the one Claude wrote for its change; else "Fix: " and
+  # the bug report's title. Every one is cleaned like any untrusted text.
+  defp title(given, problem, suggested) do
+    case {clean_title(given), suggested} do
+      {"", ""} -> String.slice("Fix: " <> problem, 0, 120)
+      {"", suggested} -> suggested
+      {clean, _suggested} -> clean
     end
   end
 
-  defp title(_none, problem), do: String.slice("Fix: " <> problem, 0, 120)
+  defp clean_title(given) when is_binary(given), do: given |> plain() |> String.slice(0, 120)
+  defp clean_title(_none), do: ""
+
+  # The fix prompt asks Claude to end its summary with "Title: <what the change
+  # does>". The last such line is its title, cleaned like any untrusted text.
+  defp claude_title(text) when is_binary(text) do
+    case Regex.scan(~r/^Title:[ \t]*(.*?)[ \t]*$/m, text, capture: :all_but_first) do
+      [] -> ""
+      lines -> lines |> List.last() |> hd() |> clean_title()
+    end
+  end
+
+  defp claude_title(_none), do: ""
+
+  # Claude's summary without that last title line, which became the title.
+  defp description(text) when is_binary(text) do
+    lines = String.split(text, "\n")
+
+    last_title =
+      lines
+      |> Enum.with_index()
+      |> Enum.filter(fn {line, _i} -> String.starts_with?(line, "Title:") end)
+      |> List.last()
+
+    case last_title do
+      nil -> text
+      {_line, i} -> lines |> List.delete_at(i) |> Enum.join("\n") |> String.trim_trailing()
+    end
+  end
+
+  defp description(_none), do: "(no description)"
 
   # A Documentation box from flyctl's list: n/a unless a person picks another.
   defp docs(value) do

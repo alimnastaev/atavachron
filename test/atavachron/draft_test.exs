@@ -444,4 +444,32 @@ defmodule Atavachron.DraftTest do
     assert unchanged.title == "Fix: sftp -C x ignored" and unchanged.docs == "na"
     assert unchanged.body =~ "- [x] n/a\n"
   end
+
+  test "the title starts as Claude's for its change, and that line leaves the description" do
+    run = %Run{
+      id: 16,
+      issue_number: 2521,
+      issue_title: "no internal port or protocol",
+      upstream_sha: @sha
+    }
+
+    test = %{test: "TestX", package: "cmd", diff: "+func TestX(t *testing.T) {}\n"}
+    w = %Attempt{diff: @fix, evidence: %{"checks" => @passes}}
+
+    fix = %Attempt{
+      label: "B",
+      output_tail: "Cause: x\n\nTitle: Reject @services #5 without internal_port \n"
+    }
+
+    texts = Draft.texts(run, test, w, fix)
+    assert texts.title == "Reject services 5 without internal_port"
+    assert String.starts_with?(texts.message, "Reject services 5 without internal_port\n\n")
+    assert texts.body =~ "```text\nCause: x\n```"
+    refute texts.body =~ "Title:"
+
+    assert Draft.texts(run, test, w, fix, title: "A person's title").title == "A person's title"
+
+    assert Draft.texts(run, test, w, %{fix | output_tail: "Cause: x"}).title ==
+             "Fix: no internal port or protocol"
+  end
 end
