@@ -2,7 +2,7 @@
 
 **From a flyctl bug report to a fix that passes flyctl's own CI: a failing test first, three sandboxed fixes, and a person in charge.**
 
-[Draft PR #8](https://github.com/alimnastaev/flyctl/pull/8) · [its CI checks, all passing](https://github.com/alimnastaev/flyctl/pull/8/checks) · Fly.io Hacksgiving 2026
+[Demo video, 1:44](https://x.com/alimnastaev/status/2127151516406464684) · [Draft PR #8](https://github.com/alimnastaev/flyctl/pull/8) · [its CI checks, all passing](https://github.com/alimnastaev/flyctl/pull/8/checks) · Fly.io Hacksgiving 2026
 
 ## The problem
 
