@@ -372,4 +372,48 @@ defmodule Atavachron.DraftTest do
     assert texts.body =~ "reads flyctl's source"
     assert texts.body =~ "these package tests fail: TestY"
   end
+
+  test "the person's title goes on the PR and the commit, cleaned of @ and #" do
+    run = run_in_fix_review()
+    github()
+
+    assert {:ok, _url} = Draft.draft(run.id, title: "  Reject @x services   #5 without ports ")
+
+    requests = requests()
+    title = "Reject x services 5 without ports"
+    assert body_of(requests, "POST", @fork <> "/pulls")["title"] == title
+    message = body_of(requests, "POST", @fork <> "/git/commits")["message"]
+    assert String.starts_with?(message, title <> "\n\nWhy: ")
+  end
+
+  test "the PR body follows flyctl's pull request template" do
+    run = %Run{
+      id: 10,
+      issue_number: 3577,
+      issue_title: "sftp [-C](x) `ignored`",
+      upstream_sha: @sha
+    }
+
+    test = %{test: "TestX", package: "cmd", diff: "+func TestX(t *testing.T) {}\n"}
+    w = %Attempt{diff: @fix, evidence: %{"checks" => @passes}}
+    fix = %Attempt{label: "B", evidence: %{"strategy" => "root cause"}, output_tail: "Cause: x"}
+    texts = Draft.texts(run, test, w, fix)
+
+    for part <- [
+          "### Change Summary\n\nWhat and Why: ",
+          "\n\nHow: fix B, root cause, chosen by a person",
+          "It changes `cmd/hello.go`.",
+          "\n\nRelated to: `superfly/flyctl#3577`",
+          "### Documentation\n\n- [ ] Fresh Produce\n- [ ] In superfly/docs, or asked for help from docs team\n- [ ] n/a\n",
+          "### Not checked\n",
+          "### Summary (written by Claude)\n"
+        ] do
+      assert texts.body =~ part
+    end
+
+    assert texts.body =~ ~s("sftp -C x ignored")
+    refute texts.body =~ "untrusted"
+    assert texts.title == "Fix: sftp -C x ignored"
+    assert Draft.texts(run, test, w, fix, " @ # ").title == texts.title
+  end
 end

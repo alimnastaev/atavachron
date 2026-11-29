@@ -227,16 +227,19 @@ defmodule AtavachronWeb.DashboardLive do
     end
   end
 
-  # A person drafts the PR after reading its exact text on the page. It runs as
-  # a task: GitHub takes a few seconds, and the page keeps updating meanwhile.
-  # One at a time; trying again is safe (Atavachron.Draft reuses what exists).
-  def handle_event("draft_pr", %{"run" => run}, %{assigns: %{drafting: nil}} = socket) do
+  # A person drafts the PR after reading its exact text on the page and writing
+  # its title. It runs as a task: GitHub takes a few seconds, and the page keeps
+  # updating meanwhile. One at a time; trying again is safe (Atavachron.Draft
+  # reuses what exists).
+  def handle_event("draft_pr", %{"run" => run} = params, %{assigns: %{drafting: nil}} = socket) do
+    title = params["title"]
+
     case Integer.parse(run) do
       {run_id, ""} ->
         {:noreply,
          socket
          |> assign(drafting: run_id)
-         |> start_async(:draft, fn -> Draft.draft(run_id) end)}
+         |> start_async(:draft, fn -> Draft.draft(run_id, title: title) end)}
 
       _invalid ->
         {:noreply, put_flash(socket, :error, "That run isn't waiting for a draft PR.")}
@@ -740,34 +743,46 @@ defmodule AtavachronWeb.DashboardLive do
                     <p class="text-xs opacity-80">
                       Fix {run.winner_label} passed its replay on a clean worker. Draft PR checks the bug report for pull requests again, rebuilds the files below from flyctl's originals (checked against git's hashes) and opens a draft pull request in alimnastaev/flyctl only, from {plan.branch} into {plan.base_branch}. Nothing is posted to superfly/flyctl.
                     </p>
-                    <p class="text-sm"><span class="opacity-70">Title:</span> {plan.title}</p>
-                    <details open>
-                      <summary class="text-xs cursor-pointer opacity-70">
-                        The pull request's text, exactly as it will be sent
-                      </summary>
-                      <pre class="text-xs whitespace-pre-wrap bg-base-100 p-2 mt-1">{plan.body}</pre>
-                    </details>
-                    <details>
-                      <summary class="text-xs cursor-pointer opacity-70">
-                        The change: the approved test, then fix {run.winner_label}'s code
-                      </summary>
-                      <.diff text={plan.test_diff} />
-                      <.diff text={plan.code_diff} />
-                    </details>
-                    <div class="flex flex-wrap items-center gap-3">
-                      <button
-                        phx-click="draft_pr"
-                        phx-value-run={run.id}
-                        class="btn btn-sm btn-primary"
-                        disabled={not is_nil(@drafting)}
-                      >
-                        <.icon name="hero-arrow-up-tray" class="size-4" />
-                        {if @drafting == run.id, do: "Drafting...", else: "Draft PR"}
-                      </button>
-                      <p class="text-xs opacity-70">
-                        Takes a few seconds. Trying again is safe: a branch or pull request that already holds this exact change is reused, never duplicated.
-                      </p>
-                    </div>
+                    <form id={"draft-form-#{run.id}"} phx-submit="draft_pr" class="space-y-3">
+                      <input type="hidden" name="run" value={run.id} />
+                      <label class="block text-sm">
+                        <span class="opacity-70">Title, which becomes the commit message</span>
+                        <input
+                          type="text"
+                          name="title"
+                          value={plan.title}
+                          maxlength="120"
+                          autocomplete="off"
+                          class="input input-sm w-full mt-1"
+                        />
+                      </label>
+                      <details open>
+                        <summary class="text-xs cursor-pointer opacity-70">
+                          The pull request's text, exactly as it will be sent
+                        </summary>
+                        <pre class="text-xs whitespace-pre-wrap bg-base-100 p-2 mt-1">{plan.body}</pre>
+                      </details>
+                      <details>
+                        <summary class="text-xs cursor-pointer opacity-70">
+                          The change: the approved test, then fix {run.winner_label}'s code
+                        </summary>
+                        <.diff text={plan.test_diff} />
+                        <.diff text={plan.code_diff} />
+                      </details>
+                      <div class="flex flex-wrap items-center gap-3">
+                        <button
+                          type="submit"
+                          class="btn btn-sm btn-primary"
+                          disabled={not is_nil(@drafting)}
+                        >
+                          <.icon name="hero-arrow-up-tray" class="size-4" />
+                          {if @drafting == run.id, do: "Drafting...", else: "Draft PR"}
+                        </button>
+                        <p class="text-xs opacity-70">
+                          Takes a few seconds. Trying again is safe: a branch or pull request that already holds this exact change is reused, never duplicated.
+                        </p>
+                      </div>
+                    </form>
                   <% {:error, reason} -> %>
                     <p class="text-xs text-error font-medium">
                       Can't draft a pull request: {Draft.describe(reason)}.

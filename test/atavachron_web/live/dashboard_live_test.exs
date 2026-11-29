@@ -455,11 +455,13 @@ defmodule AtavachronWeb.DashboardLiveTest do
     {:ok, view, _html} = live(conn, ~p"/")
     card = view |> element("#draft-#{run.id}") |> render()
 
-    assert card =~ "Fix flyctl issue 3577: flyctl ssh sftp shell -C not working"
+    assert card =~ ~s(value="Fix: flyctl ssh sftp shell -C not working")
+    assert card =~ "### Change Summary"
     assert card =~ "superfly/flyctl#3577"
     assert card =~ "atavachron/run-#{run.id}-issue-3577"
     assert card =~ "&lt;b&gt;not bold&lt;/b&gt;"
-    assert has_element?(view, ~s(button[phx-click="draft_pr"][phx-value-run="#{run.id}"]))
+    assert has_element?(view, ~s(#draft-form-#{run.id} input[name="title"]))
+    assert has_element?(view, ~s(#draft-form-#{run.id} button[type="submit"]))
   end
 
   @tag :capture_log

@@ -24,18 +24,20 @@ defmodule Atavachron.Draft do
   import Ecto.Query
   require Logger
 
-  alias Atavachron.{Fork, Patch, Repo, Runs, Triage, Upstream}
+  alias Atavachron.{Fork, Patch, Repo, Repro, Runs, Triage, Upstream}
   alias Atavachron.Records.{Attempt, Run}
 
   @reads_source ["\"go/parser\"", "\"go/ast\"", "\"golang.org/x/tools/go/"]
 
   @doc """
   Drafts the PR for run `run_id` (see the moduledoc). Returns the PR's URL;
-  for a run already drafted, the URL it has.
+  for a run already drafted, the URL it has. `:title` is the title a person
+  wrote on the page: it's cleaned like any untrusted text, and a blank one
+  falls back to the suggested title.
   """
-  @spec draft(pos_integer()) :: {:ok, String.t()} | {:error, term()}
-  def draft(run_id) do
-    with {:ok, plan} <- plan(run_id),
+  @spec draft(pos_integer(), keyword()) :: {:ok, String.t()} | {:error, term()}
+  def draft(run_id, opts \\ []) do
+    with {:ok, plan} <- plan(run_id, opts),
          {:ok, url} <- publish(plan),
          :ok <- save(plan.run_id, url) do
       {:ok, url}
@@ -54,14 +56,14 @@ defmodule Atavachron.Draft do
   names, and the title, commit message and body a person reads before
   clicking. No network.
   """
-  @spec plan(pos_integer()) :: {:ok, map()} | {:error, term()}
-  def plan(run_id) do
+  @spec plan(pos_integer(), keyword()) :: {:ok, map()} | {:error, term()}
+  def plan(run_id, opts \\ []) do
     with {:ok, run} <- ready_run(run_id),
          {:ok, test} <- approved_test(run),
          {:ok, w} <- passed_replay(run),
          {:ok, fix} <- chosen_fix(run) do
       {:ok,
-       Map.merge(texts(run, test, w, fix), %{
+       Map.merge(texts(run, test, w, fix, Keyword.get(opts, :title)), %{
          run_id: run.id,
          issue_number: run.issue_number,
          sha: run.upstream_sha,
@@ -92,33 +94,44 @@ defmodule Atavachron.Draft do
   end
 
   @doc """
-  The title, commit message and PR body. Plain about what was and wasn't
-  proved, and never linkable to superfly/flyctl.
+  The title, commit message and PR body, in flyctl's pull request template
+  (`.github/pull_request_template.md`, which its AGENTS.md asks agents to fill
+  in): the change summary and the documentation checklist, then what was and
+  wasn't checked. Never linkable to superfly/flyctl. `title` is a person's;
+  nil or blank means the suggested one.
   """
-  @spec texts(map(), map(), map(), map()) :: %{
+  @spec texts(map(), map(), map(), map(), String.t() | nil) :: %{
           title: String.t(),
           message: String.t(),
           body: String.t()
         }
-  def texts(run, test, w, fix) do
+  def texts(run, test, w, fix, title \\ nil) do
     n = run.issue_number
     short = String.slice(run.upstream_sha, 0, 7)
-    title = String.slice("Fix flyctl issue #{n}: #{plain(run.issue_title)}", 0, 120)
+    problem = inline(run.issue_title)
+    title = title(title, problem)
     strategy = (fix.evidence || %{})["strategy"]
     chosen = Enum.join(Enum.reject([fix.label, strategy], &is_nil/1), ", ")
+
+    changes =
+      case Repro.changed_paths(w.diff) do
+        [] -> ""
+        paths -> " It changes " <> Enum.map_join(paths, ", ", &"`#{&1}`") <> "."
+      end
 
     message = """
     #{title}
 
-    Chosen fix: #{chosen}. Replayed alone on a clean worker on top of the
-    approved test by atavachron, run #{run.id}. Bug report: superfly/flyctl
-    issue #{n}.
+    Why: #{problem} (bug report superfly/flyctl issue #{n}).
+
+    Chosen fix: #{chosen}, replayed alone on a clean worker on top of the
+    approved test by atavachron, run #{run.id}.
     """
 
     not_proved =
       [
         "It was never run against a real Fly.io machine or organization.",
-        "Only the package's own tests ran, not flyctl's whole suite or its linters.",
+        "Only the package's own tests ran: not flyctl's whole suite, `make lint` or `go generate`.",
         reads_source?(test.diff) &&
           "The test reads flyctl's source (`go/parser` or `go/ast`) instead of running the command, so it shows the code handles the case, not that the command works end to end."
       ]
@@ -126,23 +139,36 @@ defmodule Atavachron.Draft do
       |> Enum.map_join("\n", &("- " <> &1))
 
     body = """
-    Draft opened by atavachron, run #{run.id}. Nothing was posted to `superfly/flyctl`.
+    ### Change Summary
 
-    - **Bug report:** `superfly/flyctl##{n}` (written as code, so it doesn't link)
-    - **Based on:** flyctl at `#{short}`
-    - **Test:** `#{test.test}` in `#{test.package}`, written by Claude, approved by a person
-    - **Chosen fix:** #{chosen}, chosen by a person out of three
+    What and Why: the bug report `superfly/flyctl##{n}`, "#{problem}". A new test, `#{test.test}` in `#{test.package}`, shows it: written by Claude, approved by a person.
 
-    ### What was checked
+    How: fix #{chosen}, chosen by a person out of three that passed the same checks.#{changes} Claude's summary of the fix is at the end.
+
+    Related to: `superfly/flyctl##{n}` (written as code, so it doesn't link from this fork)
+
+    ---
+
+    ### Documentation
+
+    - [ ] Fresh Produce
+    - [ ] In superfly/docs, or asked for help from docs team
+    - [ ] n/a
+
+    Left unticked: the person who takes this upstream decides.
+
+    ### How it was checked
     - On a clean sandboxed copy of flyctl at `#{short}`, the test failed by assertion in 3 of 3 runs. A person approved it as a test of the bug report before any fix was tried.
     - This change alone, replayed on another clean copy on top of the test: the test passes in 3 of 3 runs, #{suite(w)}, and the test file is untouched.
     - Every file here was rebuilt from flyctl's originals and the reviewed diffs, and matches the git hashes of the files that were tested.
 
-    ### What was not
+    ### Not checked
     #{not_proved}
 
-    ### The fix, as Claude summarized it (untrusted text)
+    ### Summary (written by Claude)
     #{fenced(fix.output_tail || "(no summary)")}
+
+    Draft opened by atavachron, run #{run.id}. Nothing was posted to `superfly/flyctl`.
     """
 
     %{title: title, message: message, body: body}
@@ -287,6 +313,26 @@ defmodule Atavachron.Draft do
       _other ->
         "the package's tests don't all pass"
     end
+  end
+
+  # A person's title, cleaned like any untrusted text, or the suggested one.
+  defp title(given, problem) when is_binary(given) do
+    case given |> plain() |> String.slice(0, 120) do
+      "" -> title(nil, problem)
+      clean -> clean
+    end
+  end
+
+  defp title(_none, problem), do: String.slice("Fix: " <> problem, 0, 120)
+
+  # Untrusted text in the body's prose: plain, and without the characters
+  # Markdown makes links, images, code or HTML from.
+  defp inline(text) do
+    text
+    |> plain()
+    |> String.replace(~r/[\[\]()<>`*_|\\!]/u, " ")
+    |> String.replace(~r/\s+/u, " ")
+    |> String.trim()
   end
 
   # Untrusted text, one line, without the characters GitHub links on.
