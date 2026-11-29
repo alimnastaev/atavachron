@@ -228,8 +228,8 @@ defmodule AtavachronWeb.DashboardLive do
     end
   end
 
-  # A person drafts the PR after reading its exact text on the page, writing its
-  # title and ticking a Documentation box. It runs as a task: GitHub takes a few seconds, and the page keeps
+  # A person drafts the PR after reading its exact text on the page, where they
+  # can change its title and Documentation box. It runs as a task: GitHub takes a few seconds, and the page keeps
   # updating meanwhile. One at a time; trying again is safe (Atavachron.Draft
   # reuses what exists).
   def handle_event("draft_pr", %{"run" => run} = params, %{assigns: %{drafting: nil}} = socket) do

@@ -393,16 +393,17 @@ defmodule Atavachron.DraftTest do
     assert String.starts_with?(message, title <> "\n\nReported in superfly/flyctl issue 3577: ")
   end
 
-  test "without a person's title and Documentation box, nothing is drafted" do
+  test "with nothing changed, the title comes from the bug report and n/a is ticked" do
     run = run_in_fix_review()
     github()
 
-    assert Draft.draft(run.id, docs: "na") == {:error, :no_title}
-    assert Draft.draft(run.id, title: "  @ #  ", docs: "na") == {:error, :no_title}
-    assert Draft.draft(run.id, title: "Run the -C command") == {:error, :no_docs}
-    assert Draft.draft(run.id, title: "Run the -C command", docs: "yes") == {:error, :no_docs}
-    assert requests() == []
-    assert %{state: "fix_review", pr_url: nil} = Repo.get!(Run, run.id)
+    assert {:ok, _url} = Draft.draft(run.id, title: "  @ #  ", docs: "yes")
+
+    pr = body_of(requests(), "POST", @fork <> "/pulls")
+    assert String.starts_with?(pr["title"], "Fix: flyctl ssh sftp shell -C not working")
+    refute pr["title"] =~ ~r/[@#]/
+    assert pr["body"] =~ "- [ ] Fresh Produce\n"
+    assert pr["body"] =~ "- [x] n/a\n"
   end
 
   test "the PR follows flyctl's template and says nothing about the tool" do
@@ -439,8 +440,8 @@ defmodule Atavachron.DraftTest do
     assert texts.message ==
              "Run the -C command in fly ssh sftp shell\n\nReported in superfly/flyctl issue 3577: \"sftp -C x ignored\".\nTestX reproduces it and fails without this change.\n"
 
-    unfilled = Draft.texts(run, test, w, fix, title: " @ # ", docs: "yes")
-    assert unfilled.title == "" and unfilled.docs == nil
-    refute unfilled.body =~ "[x]"
+    unchanged = Draft.texts(run, test, w, fix, title: " @ # ", docs: "yes")
+    assert unchanged.title == "Fix: sftp -C x ignored" and unchanged.docs == "na"
+    assert unchanged.body =~ "- [x] n/a\n"
   end
 end

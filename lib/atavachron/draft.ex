@@ -22,9 +22,9 @@ defmodule Atavachron.Draft do
   address is broken up in the titles, and Claude's description of the change
   sits in a code block.
 
-  It reads as a flyctl pull request, with nothing in it about atavachron. A
-  person gives what flyctl's AGENTS.md asks for that a tool can't decide: a
-  title saying what the change does, and one Documentation box.
+  It reads as a flyctl pull request, with nothing in it about atavachron. The
+  title starts as "Fix: <the bug report's title>" and the Documentation box as
+  n/a; a person can change either on the page before clicking.
   """
   import Ecto.Query
   require Logger
@@ -43,14 +43,13 @@ defmodule Atavachron.Draft do
 
   @doc """
   Drafts the PR for run `run_id` (see the moduledoc). Returns the PR's URL;
-  for a run already drafted, the URL it has. A person gives `:title` (cleaned
-  like any untrusted text) and `:docs` (a value from `docs_choices/0`):
-  without both, nothing is drafted.
+  for a run already drafted, the URL it has. A person may change `:title`
+  (cleaned like any untrusted text; blank means the suggested one) and `:docs`
+  (a value from `docs_choices/0`; anything else means n/a).
   """
   @spec draft(pos_integer(), keyword()) :: {:ok, String.t()} | {:error, term()}
   def draft(run_id, opts \\ []) do
     with {:ok, plan} <- plan(run_id, opts),
-         :ok <- filled_in(plan),
          {:ok, url} <- publish(plan),
          :ok <- save(plan.run_id, url) do
       {:ok, url}
@@ -115,19 +114,19 @@ defmodule Atavachron.Draft do
   (`.github/pull_request_template.md`, which its AGENTS.md asks agents to fill
   in): the change summary and the documentation checklist, then what was and
   wasn't checked. Never linkable to superfly/flyctl. `opts` holds what a person
-  gave: `:title` (blank until written) and `:docs` (no box ticked until chosen).
+  changed: `:title` (else "Fix: " and the bug report's title) and `:docs` (else n/a).
   """
   @spec texts(map(), map(), map(), map(), keyword()) :: %{
           title: String.t(),
           message: String.t(),
           body: String.t(),
-          docs: String.t() | nil
+          docs: String.t()
         }
   def texts(run, test, w, fix, opts \\ []) do
     n = run.issue_number
     short = String.slice(run.upstream_sha, 0, 7)
     problem = inline(run.issue_title)
-    title = title(Keyword.get(opts, :title))
+    title = title(Keyword.get(opts, :title), problem)
     docs = docs(Keyword.get(opts, :docs))
 
     changes =
@@ -220,8 +219,6 @@ defmodule Atavachron.Draft do
   def describe(:not_ready), do: "this run isn't waiting for a draft PR"
   def describe(:replay_not_passed), do: "the chosen fix has no passing replay"
   def describe(:run_moved), do: "the run changed while the PR was drafted"
-  def describe(:no_title), do: "write a title first, since it becomes the commit message"
-  def describe(:no_docs), do: "tick one Documentation box first"
 
   def describe({path, reason}) when is_binary(path),
     do: "couldn't rebuild #{path} (#{short(reason)})"
@@ -329,19 +326,20 @@ defmodule Atavachron.Draft do
     end
   end
 
-  # A person's title, cleaned like any untrusted text: blank until written.
-  defp title(given) when is_binary(given), do: given |> plain() |> String.slice(0, 120)
-  defp title(_none), do: ""
-
-  # A Documentation box only from flyctl's list: anything else ticks none.
-  defp docs(value) do
-    if List.keymember?(@docs_choices, value, 0), do: value
+  # A person's title, cleaned like any untrusted text, or the suggested one.
+  defp title(given, problem) when is_binary(given) do
+    case given |> plain() |> String.slice(0, 120) do
+      "" -> title(nil, problem)
+      clean -> clean
+    end
   end
 
-  # The two things only a person can give.
-  defp filled_in(%{title: ""}), do: {:error, :no_title}
-  defp filled_in(%{docs: nil}), do: {:error, :no_docs}
-  defp filled_in(_plan), do: :ok
+  defp title(_none, problem), do: String.slice("Fix: " <> problem, 0, 120)
+
+  # A Documentation box from flyctl's list: n/a unless a person picks another.
+  defp docs(value) do
+    if List.keymember?(@docs_choices, value, 0), do: value, else: "na"
+  end
 
   # Untrusted text in the body's prose: plain, and without the characters
   # Markdown makes links, images, code or HTML from.

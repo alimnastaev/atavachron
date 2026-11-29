@@ -455,9 +455,9 @@ defmodule AtavachronWeb.DashboardLiveTest do
     {:ok, view, _html} = live(conn, ~p"/")
     card = view |> element("#draft-#{run.id}") |> render()
 
-    refute card =~ "Fix: flyctl"
+    assert card =~ ~s(value="Fix: flyctl ssh sftp shell -C not working")
     assert has_element?(view, ~s(#draft-form-#{run.id} input[name="title"][required]))
-    assert has_element?(view, ~s(#draft-form-#{run.id} input[name="docs"][value="na"]))
+    assert has_element?(view, ~s(#draft-form-#{run.id} input[name="docs"][value="na"][checked]))
     assert card =~ "### Change Summary"
     assert card =~ "superfly/flyctl#3577"
     assert card =~ "atavachron/run-#{run.id}-issue-3577"
