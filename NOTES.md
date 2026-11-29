@@ -453,3 +453,72 @@ Tested on worker-b with the harness paused (concurrency 0):
   (`VACUUM INTO`, and the copy checked for the same number of runs), then every run and attempt
   was deleted in one transaction. Workers and settings kept. The archive holds runs 1 to 16;
   PRs #6 and #7 come from runs 10 and 16 in it.
+
+## 2026-11-28 (evening): PR text, flyctl's CI on the fork, run 15, a clean slate
+
+### Draft PR text (3 commits)
+- Draft PRs follow flyctl's `.github/pull_request_template.md`, which its AGENTS.md asks agents
+  to fill in: Change Summary (What and Why; How, with Claude's description in a code block;
+  Related to, written as code), the Documentation checklist, How it was checked, Not checked.
+- Nothing in the PR or the commit is about atavachron: no footer, run number, fix label, worker
+  or replay. One line says Claude wrote the test, the change and the description, and a person
+  reviewed them.
+- Web addresses in untrusted titles are broken up: a link to an upstream issue would add an
+  event to that issue.
+- Title: making a person type it on every PR was tried and dropped the same evening (it slowed
+  the one step a person must do). It now starts as "Fix: <bug report title>" with n/a ticked;
+  both can be changed, and the preview (now with the commit message) follows.
+- Gap: the bug report's title can promise more than the fix does. #2521 says "no internal port
+  or protocol", but the fix checks only internal_port, so run 16 needed a typed title. Next: the
+  fix prompt asks Claude for a title line describing its own change.
+
+### flyctl's CI on the fork
+- Actions enabled on alimnastaev/flyctl. On: Checks (pre-commit, golangci-lint v2.15.0),
+  CI - Dev (`make test` on Linux, macOS, Windows), CI (`go generate` diff, started by hand) and
+  Test. Disabled: both auto-release workflows, Build & Release, Build, Preflight Tests, Preflight
+  Tests Cleanup (Fly's secrets or large runner, or releases in the fork).
+- Workflow token set to read-only, and Actions may not create or approve PRs. CI runs
+  Claude-written code, and checkout leaves the token in the git config.
+- PR #6 (run 10, #3577): CI - Dev passed in 7m 6s, flyctl's whole unit suite on three operating
+  systems. Checks failed: golangci-lint nlreturn ("return with no blank line before") at
+  `sftp.go:991` and `sftp_command_flag_test.go:43`. Left as is: Draft PR sends exactly the
+  files that were tested, and fixing lint by hand isn't the harness's job. Next: golangci-lint
+  in the worker baseline, run before the replay.
+- PR #7 (run 16, #2521): title typed by a person, "Reject fly.toml services that have no
+  internal_port". All five checks passed: lint, pre-commit, and tests on macOS, Linux and
+  Windows. A Claude-written fix, chosen by a person, green under flyctl's own CI.
+- `go generate` (the CI workflow, by hand): not run yet.
+- Local lint on the laptop abandoned: golangci-lint v2.15.0 needs Go 1.27.3, and the toolchain
+  download stalled.
+
+### Runs 10 and 16 redrafted (operator step)
+- PRs #2, #3 and #4 closed and their branches deleted, then runs 10 and 16 set back from
+  pr_drafted to fix_review (pr_url cleared) with `bin/atavachron eval`, so new PRs got the new
+  text. Draft reuses an open PR, and a branch holding the same files keeps its old commit.
+
+### Run 15, start to finish
+- It had stopped as "cannot reproduce" on the abbreviated-hash false alarm fixed in 5bc54eb.
+  Re-judged with `bin/atavachron eval` (operator step, one transaction, through
+  `Gate.advance/3`): R on worker-a, V on worker-b, the same split as run 16, and the current
+  check says same change, so it moved to repro_review. No workers, no Claude calls.
+- Approved. A ($0.095), B ($0.109) and C ($0.076) all passed the checks. Reading them: A rejects
+  only when both port and protocol are missing; C's message suggests `[services.concurrency]`
+  itself is the mistake, though flyctl's own `testdata/full-reference.toml` uses it under
+  `[[services]]`; B is right but adds a protocol warning. B chosen; run 16's B stays the PR.
+- W tries 1 and 2 (02:44 UTC) failed with "seal: error" and "diff: error": both calls hung for
+  10 s. The Sprites API timed out until about 02:52 UTC (Req.TransportError timeouts; cleaning
+  worker-b failed at restore after 180 s, then at find). Restores took 60 to 190 s all evening.
+  Next: name the error's kind (atom or module) instead of "error", without its contents.
+- Choosing B again crashed twice (03:22 and 03:27 UTC): the new W job saved its row as try 1,
+  and the unique index on (run_id, label, try_number) refused it, on one worker, then the
+  other. Never exercised before: run 16's replay passed the first time.
+- Fixed ("Number a new attempt after the run's earlier tries"): a row takes the run's next
+  number for its step. The controller's own count still decides retries; the Recorder finds
+  rows by run, label and "running", never by number. Proven live: W try 3 passed. Not drafted:
+  #7 already covers #2521.
+
+### Clean slate (operator step)
+- The live database was copied to `archive-before-clean-2026-11-29.db` in the data folder
+  (`VACUUM INTO`, and the copy checked for the same number of runs), then every run and attempt
+  was deleted in one transaction. Workers and settings kept. The archive holds runs 1 to 16;
+  PRs #6 and #7 come from runs 10 and 16 in it.
