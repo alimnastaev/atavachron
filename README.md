@@ -1,20 +1,48 @@
 # atavachron
 
-**Prove the bug first.** atavachron takes a bug report for flyctl, Fly.io's command-line tool, and has Claude write one failing test that shows the bug, before anyone writes a fix. Code runs that test on a clean, sandboxed Fly.io Sprite; a person approves it. Then three fixes are tried in parallel, each on its own sandboxed Sprite, each checked by code against the approved test. A person picks one, it is replayed alone on a clean Sprite, and it becomes a **draft pull request in my fork** of flyctl, in flyctl's own pull request template. Nothing is ever posted to `superfly/flyctl`.
+**From a flyctl bug report to a fix that passes flyctl's own CI: a failing test first, three sandboxed fixes, and a person in charge.**
 
-Built for Fly.io's Hacksgiving 2026, in Elixir and Phoenix LiveView, on Sprites.
+[Draft PR #8](https://github.com/alimnastaev/flyctl/pull/8) · [its CI checks, all passing](https://github.com/alimnastaev/flyctl/pull/8/checks) · Fly.io Hacksgiving 2026
 
-## What it produced
+## The problem
 
-| Bug report | What happened | Result |
-| --- | --- | --- |
-| `superfly/flyctl#2521`, flyctl accepts a service with no internal port or protocol | Test approved, three fixes passed, a person chose the smallest (A), replayed clean | [Draft PR #8](https://github.com/alimnastaev/flyctl/pull/8): **all five of flyctl's CI checks pass**: lint, pre-commit, and the full test suite on Linux, macOS and Windows. Title written by Claude for its own change. |
-| `superfly/flyctl#3577`, `fly ssh sftp shell -C` is ignored | An earlier run, whose test read flyctl's source instead of running the command (such tests are now refused) | [Draft PR #6](https://github.com/alimnastaev/flyctl/pull/6): tests pass on all three operating systems; lint flags two missing blank lines before `return`, which led to the lint rules now in the prompt |
-| `superfly/flyctl#3577`, again, under today's rules | Claude found the bug can only be shown over a live SSH connection, which the sandbox doesn't have, so it wrote no test and said why | **cannot reproduce**: the harness says no instead of faking a test |
+An AI agent can write a plausible pull request in minutes. A maintainer can't trust it: nothing shows the bug was real, nothing shows the change fixes that bug and only that bug, and the agent graded its own work. So the PR waits in a review queue and often costs the maintainer more time than it saves.
 
-The demo video shows the #3577 and #2521 runs side by side, from bug report to PR #8.
+## What atavachron does
 
-## How a run works
+It makes an AI-written fix earn its way to a pull request, with evidence at every step.
+
+1. **Proof first.** Claude writes one failing test for the bug report. Code runs it 3 times on a clean, sandboxed Sprite, and a person approves it. No test, no fix.
+2. **More than one answer.** Three fixes with three strategies run in parallel, each on its own Sprite, each checked by code against the approved test.
+3. **A person chooses.** Passing the same checks doesn't make fixes equal, so a person reads them side by side.
+4. **Clean replay, then a draft PR.** The chosen fix is replayed alone on a clean Sprite, then becomes a draft PR in a fork, in flyctl's own template. flyctl's CI is the outside referee. Nothing is posted to `superfly/flyctl`.
+
+## Results
+
+- **flyctl #2521** (a service with no internal port or protocol is accepted; open since July 2023): from bug report to [draft PR #8](https://github.com/alimnastaev/flyctl/pull/8) in about 30 minutes, reviews included, for $0.28 of Claude usage. All five of flyctl's CI checks pass: lint, pre-commit, and the full test suite on Linux, macOS and Windows. The PR title is Claude's, written for its own change.
+- **flyctl #3577** (`fly ssh sftp shell -C` is ignored): it can only be shown over a live SSH connection, which the sandbox doesn't have. atavachron wrote no test, said why, and spent nothing on fixes ($0.07). Saying no is a result.
+- **Why proof comes first:** of 17 open flyctl bug reports checked against the code during the week, only 2 were real bugs in flyctl's code. The rest were already fixed, on Fly's servers, needed live infrastructure, or were questions. Paying for fixes before proving the bug would have wasted most of the money.
+
+## Why Sprites
+
+- **Checkpoints make "clean" cheap and checkable.** Every attempt starts from the same baseline checkpoint, and a restore after it wipes whatever the AI-written code did.
+- **Connectors keep keys off the machines.** Workers run AI-written code with no credentials: the Sprites gateway adds the Anthropic key, and GitHub writes go through a fork-only connector on the home Sprite.
+- **Network policy locks the workers in.** A worker can reach only the gateway.
+
+Built on 3 Sprites (one home, two workers) with 3 connectors (Anthropic, TypeSafeAI's Jev, a custom GitHub one), between November 24 and 29, 2026: see the commit history and [NOTES.md](NOTES.md).
+
+## Questions a reviewer might ask
+
+- **Where is the agent, if a person decides?** The agents do the work: Claude Code writes the test and the fixes on its own, and Jev triages. The harness decides what runs where. A person makes the four calls that end with their name on a PR: Reproduce, Approve, Choose, Draft PR.
+- **Why not let a model pick the best fix?** The fixes were written after reading untrusted text, and a diff can argue for itself; a test result can't. In the #2521 runs, a fix that passed every check was still wrong: its error message called the documented config layout a mistake.
+- **Why three fixes, not one?** Identical prompts tend to fail the same way. Three strategies (smallest change, root cause, two hypotheses) give a person real alternatives, at 7 to 9 cents each.
+- **Why not open the PR upstream?** Maintainers' time. Drafts stay in the fork; taking one upstream is a separate, human step.
+- **What stops a malicious bug report?** It's treated as data: fetched by code, hidden text stripped, fenced in the prompt. Workers are sealed, hold no credentials and can reach nothing but the Sprites gateway, and a person approves both the test and the fix. See [SECURITY.md](SECURITY.md).
+- **What if the bug can't be reproduced?** The run stops and says why, before any fix is paid for (#3577).
+- **Does it work beyond flyctl?** Not yet: it's built for Go and pinned to one flyctl commit. Another repository needs its own worker baseline.
+- **Can I run it?** It needs a Sprites org, three connectors and a token, so the fastest look is the demo video and PR #8. The 200+ tests run offline: `mix test`.
+
+## How a run works, in detail
 
 ```mermaid
 %%{init: {"theme": "neutral"}}%%
@@ -106,12 +134,14 @@ The bug report is written by a member of the public, so everything downstream of
 
 - **Show the gate saying no.** A harness that always produces a fix is less trustworthy than one that can say "this can't be proven here". #3577 needs a live SSH session; the honest result is no test at all.
 - **Passing checks isn't the end of review.** In every #2521 run, at least one fix passed every check and was still the wrong choice: an error message pointing at the documented config layout as the mistake, a protocol check that would break working configs, a fixture edit that only made a test pass on its own worker.
+- **An outside referee catches what your own checks miss.** An earlier draft PR (#6, for #3577) passed flyctl's tests on all three operating systems but failed its lint on two missing blank lines before `return`. The prompts now carry flyctl's lint rules, and PR #8 passes everything.
 - **The replay earns its place.** Fixes are judged on the worker that wrote them; only the clean replay of the chosen fix counts as evidence.
 - **Comparing diffs across machines is subtle.** Git abbreviates blob hashes based on repository size, so the same change looked different on two workers until diffs used `--full-index` and compared hashes by prefix.
 - **Rare paths need tests too.** Choosing a fix again after its replay failed crashed on a unique index until new attempts continued the run's numbering; it surfaced live, and the fix was proven on the same run.
 
 ## Limits and next steps
 
+- **Two bug reports is a demonstration, not a benchmark.** One went all the way to a green PR and one was honestly refused. Next: a backlog check that runs the gate over many open bug reports, with a spending cap, and reports how many it could prove.
 - **Lint runs only as instructions.** golangci-lint isn't installed on the workers, so Claude follows flyctl's lint rules by hand and runs `gofmt` and `go vet`. Next: golangci-lint in the worker baseline, run with `--fix` on the approved test and each fix before the replay.
 - **The baseline is pinned.** The workers are built on one flyctl commit; bugs in newer code need a newer baseline.
 - **Bugs that need live Fly infrastructure can't be reproduced.** That's by design: workers have no credentials and almost no network.
