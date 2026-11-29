@@ -16,10 +16,15 @@ defmodule Atavachron.Draft do
        reused only when they hold exactly this change.
     4. The run keeps the PR's link and becomes "pr_drafted".
 
-  The text never links to superfly/flyctl: GitHub turns an issue reference or
-  an @name in a commit or PR into an event on that issue, or a notification.
-  So the issue is written as code, every `@` and `#` is dropped from the
-  title, and Claude's summary sits in a code block.
+  The text never links to superfly/flyctl: GitHub turns an issue reference, a
+  link to an issue or an @name in a commit or PR into an event on that issue,
+  or a notification. So the issue is written as code, every `@`, `#` and web
+  address is broken up in the titles, and Claude's description of the change
+  sits in a code block.
+
+  It reads as a flyctl pull request, with nothing in it about atavachron. A
+  person gives what flyctl's AGENTS.md asks for that a tool can't decide: a
+  title saying what the change does, and one Documentation box.
   """
   import Ecto.Query
   require Logger
@@ -29,15 +34,23 @@ defmodule Atavachron.Draft do
 
   @reads_source ["\"go/parser\"", "\"go/ast\"", "\"golang.org/x/tools/go/"]
 
+  # The Documentation boxes in flyctl's pull request template.
+  @docs_choices [
+    {"fresh", "Fresh Produce"},
+    {"docs", "In superfly/docs, or asked for help from docs team"},
+    {"na", "n/a"}
+  ]
+
   @doc """
   Drafts the PR for run `run_id` (see the moduledoc). Returns the PR's URL;
-  for a run already drafted, the URL it has. `:title` is the title a person
-  wrote on the page: it's cleaned like any untrusted text, and a blank one
-  falls back to the suggested title.
+  for a run already drafted, the URL it has. A person gives `:title` (cleaned
+  like any untrusted text) and `:docs` (a value from `docs_choices/0`):
+  without both, nothing is drafted.
   """
   @spec draft(pos_integer(), keyword()) :: {:ok, String.t()} | {:error, term()}
   def draft(run_id, opts \\ []) do
     with {:ok, plan} <- plan(run_id, opts),
+         :ok <- filled_in(plan),
          {:ok, url} <- publish(plan),
          :ok <- save(plan.run_id, url) do
       {:ok, url}
@@ -51,6 +64,10 @@ defmodule Atavachron.Draft do
     end
   end
 
+  @doc "The Documentation boxes a person ticks one of: a value and flyctl's text."
+  @spec docs_choices() :: [{String.t(), String.t()}]
+  def docs_choices, do: @docs_choices
+
   @doc """
   Everything the PR is made of, read from the run: the diffs, the branch
   names, and the title, commit message and body a person reads before
@@ -63,7 +80,7 @@ defmodule Atavachron.Draft do
          {:ok, w} <- passed_replay(run),
          {:ok, fix} <- chosen_fix(run) do
       {:ok,
-       Map.merge(texts(run, test, w, fix, Keyword.get(opts, :title)), %{
+       Map.merge(texts(run, test, w, fix, opts), %{
          run_id: run.id,
          issue_number: run.issue_number,
          sha: run.upstream_sha,
@@ -97,35 +114,33 @@ defmodule Atavachron.Draft do
   The title, commit message and PR body, in flyctl's pull request template
   (`.github/pull_request_template.md`, which its AGENTS.md asks agents to fill
   in): the change summary and the documentation checklist, then what was and
-  wasn't checked. Never linkable to superfly/flyctl. `title` is a person's;
-  nil or blank means the suggested one.
+  wasn't checked. Never linkable to superfly/flyctl. `opts` holds what a person
+  gave: `:title` (blank until written) and `:docs` (no box ticked until chosen).
   """
-  @spec texts(map(), map(), map(), map(), String.t() | nil) :: %{
+  @spec texts(map(), map(), map(), map(), keyword()) :: %{
           title: String.t(),
           message: String.t(),
-          body: String.t()
+          body: String.t(),
+          docs: String.t() | nil
         }
-  def texts(run, test, w, fix, title \\ nil) do
+  def texts(run, test, w, fix, opts \\ []) do
     n = run.issue_number
     short = String.slice(run.upstream_sha, 0, 7)
     problem = inline(run.issue_title)
-    title = title(title, problem)
-    strategy = (fix.evidence || %{})["strategy"]
-    chosen = Enum.join(Enum.reject([fix.label, strategy], &is_nil/1), ", ")
+    title = title(Keyword.get(opts, :title))
+    docs = docs(Keyword.get(opts, :docs))
 
     changes =
       case Repro.changed_paths(w.diff) do
         [] -> ""
-        paths -> " It changes " <> Enum.map_join(paths, ", ", &"`#{&1}`") <> "."
+        paths -> "the change is in " <> Enum.map_join(paths, ", ", &"`#{&1}`") <> ". "
       end
 
     message = """
     #{title}
 
-    Why: #{problem} (bug report superfly/flyctl issue #{n}).
-
-    Chosen fix: #{chosen}, replayed alone on a clean worker on top of the
-    approved test by atavachron, run #{run.id}.
+    Reported in superfly/flyctl issue #{n}: "#{problem}".
+    #{plain(test.test)} reproduces it and fails without this change.
     """
 
     not_proved =
@@ -138,40 +153,37 @@ defmodule Atavachron.Draft do
       |> Enum.filter(& &1)
       |> Enum.map_join("\n", &("- " <> &1))
 
+    checklist =
+      Enum.map_join(@docs_choices, "\n", fn {value, text} ->
+        if value == docs, do: "- [x] " <> text, else: "- [ ] " <> text
+      end)
+
     body = """
     ### Change Summary
 
-    What and Why: the bug report `superfly/flyctl##{n}`, "#{problem}". A new test, `#{test.test}` in `#{test.package}`, shows it: written by Claude, approved by a person.
+    What and Why: fixes "#{problem}", reported in `superfly/flyctl##{n}`. A new test, `#{test.test}` in `#{test.package}`, reproduces it.
 
-    How: fix #{chosen}, chosen by a person out of three that passed the same checks.#{changes} Claude's summary of the fix is at the end.
+    How: #{changes}Claude wrote the test, the change and the description below; a person reviewed them.
 
-    Related to: `superfly/flyctl##{n}` (written as code, so it doesn't link from this fork)
+    #{fenced(fix.output_tail || "(no description)")}
+
+    Related to: `superfly/flyctl##{n}`
 
     ---
 
     ### Documentation
 
-    - [ ] Fresh Produce
-    - [ ] In superfly/docs, or asked for help from docs team
-    - [ ] n/a
-
-    Left unticked: the person who takes this upstream decides.
+    #{checklist}
 
     ### How it was checked
-    - On a clean sandboxed copy of flyctl at `#{short}`, the test failed by assertion in 3 of 3 runs. A person approved it as a test of the bug report before any fix was tried.
-    - This change alone, replayed on another clean copy on top of the test: the test passes in 3 of 3 runs, #{suite(w)}, and the test file is untouched.
-    - Every file here was rebuilt from flyctl's originals and the reviewed diffs, and matches the git hashes of the files that were tested.
+    - On a clean checkout of flyctl at `#{short}`, without the change, the test fails on its assertion in 3 of 3 runs. It was written and reviewed before any change was tried, so it wasn't fitted to one.
+    - With the change, the test passes in 3 of 3 runs and #{suite(w)}.
 
     ### Not checked
     #{not_proved}
-
-    ### Summary (written by Claude)
-    #{fenced(fix.output_tail || "(no summary)")}
-
-    Draft opened by atavachron, run #{run.id}. Nothing was posted to `superfly/flyctl`.
     """
 
-    %{title: title, message: message, body: body}
+    %{title: title, message: message, body: body, docs: docs}
   end
 
   @doc "A short, plain reason for the page and the log."
@@ -208,6 +220,8 @@ defmodule Atavachron.Draft do
   def describe(:not_ready), do: "this run isn't waiting for a draft PR"
   def describe(:replay_not_passed), do: "the chosen fix has no passing replay"
   def describe(:run_moved), do: "the run changed while the PR was drafted"
+  def describe(:no_title), do: "write a title first, since it becomes the commit message"
+  def describe(:no_docs), do: "tick one Documentation box first"
 
   def describe({path, reason}) when is_binary(path),
     do: "couldn't rebuild #{path} (#{short(reason)})"
@@ -315,15 +329,19 @@ defmodule Atavachron.Draft do
     end
   end
 
-  # A person's title, cleaned like any untrusted text, or the suggested one.
-  defp title(given, problem) when is_binary(given) do
-    case given |> plain() |> String.slice(0, 120) do
-      "" -> title(nil, problem)
-      clean -> clean
-    end
+  # A person's title, cleaned like any untrusted text: blank until written.
+  defp title(given) when is_binary(given), do: given |> plain() |> String.slice(0, 120)
+  defp title(_none), do: ""
+
+  # A Documentation box only from flyctl's list: anything else ticks none.
+  defp docs(value) do
+    if List.keymember?(@docs_choices, value, 0), do: value
   end
 
-  defp title(_none, problem), do: String.slice("Fix: " <> problem, 0, 120)
+  # The two things only a person can give.
+  defp filled_in(%{title: ""}), do: {:error, :no_title}
+  defp filled_in(%{docs: nil}), do: {:error, :no_docs}
+  defp filled_in(_plan), do: :ok
 
   # Untrusted text in the body's prose: plain, and without the characters
   # Markdown makes links, images, code or HTML from.
@@ -335,11 +353,13 @@ defmodule Atavachron.Draft do
     |> String.trim()
   end
 
-  # Untrusted text, one line, without the characters GitHub links on.
+  # Untrusted text, one line, without what GitHub links on: @names, #numbers
+  # and web addresses.
   defp plain(text) do
     text
     |> to_string()
     |> String.replace(~r/[\x00-\x1F\x7F@#]/u, " ")
+    |> String.replace(~r{://|\bwww\.}iu, " ")
     |> String.replace(~r/\s+/u, " ")
     |> String.trim()
   end

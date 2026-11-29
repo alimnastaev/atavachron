@@ -34,7 +34,8 @@ defmodule AtavachronWeb.DashboardLive do
        issue_ref: "",
        issue: nil,
        intake_error: nil,
-       drafting: nil
+       drafting: nil,
+       draft_forms: %{}
      )
      |> refresh()}
   end
@@ -227,19 +228,19 @@ defmodule AtavachronWeb.DashboardLive do
     end
   end
 
-  # A person drafts the PR after reading its exact text on the page and writing
-  # its title. It runs as a task: GitHub takes a few seconds, and the page keeps
+  # A person drafts the PR after reading its exact text on the page, writing its
+  # title and ticking a Documentation box. It runs as a task: GitHub takes a few seconds, and the page keeps
   # updating meanwhile. One at a time; trying again is safe (Atavachron.Draft
   # reuses what exists).
   def handle_event("draft_pr", %{"run" => run} = params, %{assigns: %{drafting: nil}} = socket) do
-    title = params["title"]
+    opts = form_opts(params)
 
     case Integer.parse(run) do
       {run_id, ""} ->
         {:noreply,
          socket
          |> assign(drafting: run_id)
-         |> start_async(:draft, fn -> Draft.draft(run_id, title: title) end)}
+         |> start_async(:draft, fn -> Draft.draft(run_id, opts) end)}
 
       _invalid ->
         {:noreply, put_flash(socket, :error, "That run isn't waiting for a draft PR.")}
@@ -248,6 +249,19 @@ defmodule AtavachronWeb.DashboardLive do
 
   def handle_event("draft_pr", _params, socket),
     do: {:noreply, put_flash(socket, :error, "A draft PR is already being made. Wait for it.")}
+
+  # Typing the title or ticking a box shows that run's PR text again, so the page
+  # always holds exactly what Draft PR would send.
+  def handle_event("draft_form", %{"run" => run} = params, socket) do
+    case Integer.parse(run) do
+      {run_id, ""} ->
+        forms = Map.put(socket.assigns.draft_forms, run_id, form_opts(params))
+        {:noreply, assign(socket, draft_forms: forms, drafts: drafts(socket.assigns.runs, forms))}
+
+      _invalid ->
+        {:noreply, socket}
+    end
+  end
 
   @impl true
   def handle_async(:draft, {:ok, {:ok, _url}}, socket) do
@@ -305,7 +319,7 @@ defmodule AtavachronWeb.DashboardLive do
       limit: harness(&Settings.limit/0, nil),
       attempts: recent_attempts(),
       runs: runs,
-      drafts: drafts(runs),
+      drafts: drafts(runs, socket.assigns.draft_forms),
       choosing: choosing()
     )
   end
@@ -330,11 +344,14 @@ defmodule AtavachronWeb.DashboardLive do
 
   # What Draft PR would send, for each run waiting for it, shown before anyone clicks.
   # Smoke and dry runs also end in "fix_review", but with no chosen fix: no card for them.
-  defp drafts(runs) do
+  defp drafts(runs, forms) do
     for r <- runs, r.state == "fix_review" and is_binary(r.winner_label), into: %{} do
-      {r.id, Draft.plan(r.id)}
+      {r.id, Draft.plan(r.id, Map.get(forms, r.id, []))}
     end
   end
+
+  # What a person typed and ticked on a Draft PR card.
+  defp form_opts(params), do: [title: params["title"], docs: params["docs"]]
 
   # Runs waiting for a person to choose a fix, each with its latest A, B and C.
   defp choosing do
@@ -743,7 +760,12 @@ defmodule AtavachronWeb.DashboardLive do
                     <p class="text-xs opacity-80">
                       Fix {run.winner_label} passed its replay on a clean worker. Draft PR checks the bug report for pull requests again, rebuilds the files below from flyctl's originals (checked against git's hashes) and opens a draft pull request in alimnastaev/flyctl only, from {plan.branch} into {plan.base_branch}. Nothing is posted to superfly/flyctl.
                     </p>
-                    <form id={"draft-form-#{run.id}"} phx-submit="draft_pr" class="space-y-3">
+                    <form
+                      id={"draft-form-#{run.id}"}
+                      phx-change="draft_form"
+                      phx-submit="draft_pr"
+                      class="space-y-3"
+                    >
                       <input type="hidden" name="run" value={run.id} />
                       <label class="block text-sm">
                         <span class="opacity-70">Title, which becomes the commit message</span>
@@ -751,16 +773,44 @@ defmodule AtavachronWeb.DashboardLive do
                           type="text"
                           name="title"
                           value={plan.title}
+                          placeholder="What the change does, like a commit title"
+                          required
                           maxlength="120"
+                          phx-debounce="300"
                           autocomplete="off"
                           class="input input-sm w-full mt-1"
                         />
                       </label>
+                      <fieldset class="text-sm">
+                        <legend class="opacity-70">
+                          Documentation: flyctl's template asks for one box
+                        </legend>
+                        <label
+                          :for={{value, text} <- Draft.docs_choices()}
+                          class="flex items-center gap-2 mt-1"
+                        >
+                          <input
+                            type="radio"
+                            name="docs"
+                            value={value}
+                            checked={plan.docs == value}
+                            required
+                            class="radio radio-xs"
+                          />
+                          <span>{text}</span>
+                        </label>
+                      </fieldset>
                       <details open>
                         <summary class="text-xs cursor-pointer opacity-70">
                           The pull request's text, exactly as it will be sent
                         </summary>
                         <pre class="text-xs whitespace-pre-wrap bg-base-100 p-2 mt-1">{plan.body}</pre>
+                      </details>
+                      <details>
+                        <summary class="text-xs cursor-pointer opacity-70">
+                          The commit message
+                        </summary>
+                        <pre class="text-xs whitespace-pre-wrap bg-base-100 p-2 mt-1">{plan.message}</pre>
                       </details>
                       <details>
                         <summary class="text-xs cursor-pointer opacity-70">

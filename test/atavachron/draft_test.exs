@@ -7,6 +7,8 @@ defmodule Atavachron.DraftTest do
 
   @sha "3c7f64a2740792d4bf5d30f91a8772ad22120c1f"
   @fork "/custom_api/gh/repos/alimnastaev/flyctl"
+  # What a person gives on the Draft PR card.
+  @form [title: "Run the -C command in fly ssh sftp shell", docs: "na"]
   @hello ~s|package cmd\nimport "fmt"\nfunc Hello() {\n    fmt.Println("hello")\n}\n|
 
   # Real `git diff` output (the same fixtures as PatchTest).
@@ -196,7 +198,7 @@ defmodule Atavachron.DraftTest do
     run = run_in_fix_review()
     github()
 
-    assert Draft.draft(run.id) == {:ok, "https://github.com/alimnastaev/flyctl/pull/1"}
+    assert Draft.draft(run.id, @form) == {:ok, "https://github.com/alimnastaev/flyctl/pull/1"}
 
     assert %{state: "pr_drafted", pr_url: "https://github.com/alimnastaev/flyctl/pull/1"} =
              Repo.get!(Run, run.id)
@@ -222,7 +224,7 @@ defmodule Atavachron.DraftTest do
     refute pr["title"] =~ ~r/[@#]/
 
     # Drafting again only returns the link: nothing is asked of GitHub.
-    assert Draft.draft(run.id) == {:ok, "https://github.com/alimnastaev/flyctl/pull/1"}
+    assert Draft.draft(run.id, @form) == {:ok, "https://github.com/alimnastaev/flyctl/pull/1"}
     assert requests() == []
   end
 
@@ -246,7 +248,7 @@ defmodule Atavachron.DraftTest do
       ]
     })
 
-    assert Draft.draft(run.id) == {:error, {:pr_exists, 5494}}
+    assert Draft.draft(run.id, @form) == {:error, {:pr_exists, 5494}}
     assert requests() == []
     assert %{state: "fix_review", pr_url: nil} = Repo.get!(Run, run.id)
   end
@@ -255,7 +257,7 @@ defmodule Atavachron.DraftTest do
     run = run_in_fix_review()
     github(%{hello: @hello <> "// changed upstream\n"})
 
-    assert Draft.draft(run.id) == {:error, {"cmd/hello.go", :base_mismatch}}
+    assert Draft.draft(run.id, @form) == {:error, {"cmd/hello.go", :base_mismatch}}
     assert requests() == []
   end
 
@@ -285,7 +287,7 @@ defmodule Atavachron.DraftTest do
       end
     })
 
-    assert Draft.draft(run.id) == {:ok, "https://github.com/alimnastaev/flyctl/pull/7"}
+    assert Draft.draft(run.id, @form) == {:ok, "https://github.com/alimnastaev/flyctl/pull/7"}
     refute body_of(requests(), "POST", @fork <> "/pulls")
   end
 
@@ -307,7 +309,7 @@ defmodule Atavachron.DraftTest do
       end
     })
 
-    assert Draft.draft(run.id) == {:error, {:branch_taken, branch}}
+    assert Draft.draft(run.id, @form) == {:error, {:branch_taken, branch}}
     assert %{state: "fix_review"} = Repo.get!(Run, run.id)
   end
 
@@ -320,7 +322,7 @@ defmodule Atavachron.DraftTest do
       end
     })
 
-    assert Draft.draft(run.id) == {:error, :not_the_fork}
+    assert Draft.draft(run.id, @form) == {:error, :not_the_fork}
     assert Enum.all?(requests(), fn {method, _, _} -> method == "GET" end)
   end
 
@@ -341,7 +343,7 @@ defmodule Atavachron.DraftTest do
     run = %Run{
       id: 10,
       issue_number: 3577,
-      issue_title: "sftp -C @someone #12",
+      issue_title: "sftp -C @someone #12 https://github.com/superfly/flyctl/issues/12",
       upstream_sha: @sha
     }
 
@@ -367,26 +369,43 @@ defmodule Atavachron.DraftTest do
     refute texts.title =~ ~r/[@#]/
     refute texts.message =~ ~r/[@#]/
     refute outside_code =~ ~r/[@#]\w/
+    refute outside_code =~ "://"
+    refute texts.message =~ "://"
     assert texts.body =~ "````text\nsee #5494"
     assert texts.body =~ "never run against a real Fly.io machine"
     assert texts.body =~ "reads flyctl's source"
     assert texts.body =~ "these package tests fail: TestY"
   end
 
-  test "the person's title goes on the PR and the commit, cleaned of @ and #" do
+  test "the person's title and box go on the PR and the commit, cleaned of @ and #" do
     run = run_in_fix_review()
     github()
 
-    assert {:ok, _url} = Draft.draft(run.id, title: "  Reject @x services   #5 without ports ")
+    assert {:ok, _url} =
+             Draft.draft(run.id, title: "  Reject @x services   #5 without ports ", docs: "fresh")
 
     requests = requests()
     title = "Reject x services 5 without ports"
-    assert body_of(requests, "POST", @fork <> "/pulls")["title"] == title
+    pr = body_of(requests, "POST", @fork <> "/pulls")
+    assert pr["title"] == title
+    assert pr["body"] =~ "- [x] Fresh Produce\n- [ ] In superfly/docs"
     message = body_of(requests, "POST", @fork <> "/git/commits")["message"]
-    assert String.starts_with?(message, title <> "\n\nWhy: ")
+    assert String.starts_with?(message, title <> "\n\nReported in superfly/flyctl issue 3577: ")
   end
 
-  test "the PR body follows flyctl's pull request template" do
+  test "without a person's title and Documentation box, nothing is drafted" do
+    run = run_in_fix_review()
+    github()
+
+    assert Draft.draft(run.id, docs: "na") == {:error, :no_title}
+    assert Draft.draft(run.id, title: "  @ #  ", docs: "na") == {:error, :no_title}
+    assert Draft.draft(run.id, title: "Run the -C command") == {:error, :no_docs}
+    assert Draft.draft(run.id, title: "Run the -C command", docs: "yes") == {:error, :no_docs}
+    assert requests() == []
+    assert %{state: "fix_review", pr_url: nil} = Repo.get!(Run, run.id)
+  end
+
+  test "the PR follows flyctl's template and says nothing about the tool" do
     run = %Run{
       id: 10,
       issue_number: 3577,
@@ -397,23 +416,31 @@ defmodule Atavachron.DraftTest do
     test = %{test: "TestX", package: "cmd", diff: "+func TestX(t *testing.T) {}\n"}
     w = %Attempt{diff: @fix, evidence: %{"checks" => @passes}}
     fix = %Attempt{label: "B", evidence: %{"strategy" => "root cause"}, output_tail: "Cause: x"}
-    texts = Draft.texts(run, test, w, fix)
+    texts = Draft.texts(run, test, w, fix, @form)
 
     for part <- [
-          "### Change Summary\n\nWhat and Why: ",
-          "\n\nHow: fix B, root cause, chosen by a person",
-          "It changes `cmd/hello.go`.",
-          "\n\nRelated to: `superfly/flyctl#3577`",
-          "### Documentation\n\n- [ ] Fresh Produce\n- [ ] In superfly/docs, or asked for help from docs team\n- [ ] n/a\n",
-          "### Not checked\n",
-          "### Summary (written by Claude)\n"
+          "### Change Summary\n\nWhat and Why: fixes \"sftp -C x ignored\", reported in `superfly/flyctl#3577`.",
+          "\n\nHow: the change is in `cmd/hello.go`. Claude wrote the test, the change",
+          "```text\nCause: x\n```\n\nRelated to: `superfly/flyctl#3577`\n\n---\n\n",
+          "### Documentation\n\n- [ ] Fresh Produce\n- [ ] In superfly/docs, or asked for help from docs team\n- [x] n/a\n",
+          "### How it was checked\n",
+          "### Not checked\n"
         ] do
       assert texts.body =~ part
     end
 
-    assert texts.body =~ ~s("sftp -C x ignored")
-    refute texts.body =~ "untrusted"
-    assert texts.title == "Fix: sftp -C x ignored"
-    assert Draft.texts(run, test, w, fix, " @ # ").title == texts.title
+    for tool <- ["atavachron", "run 10", "fix B", "root cause", "worker", "replay"] do
+      refute texts.body =~ tool
+      refute texts.message =~ tool
+    end
+
+    assert texts.title == "Run the -C command in fly ssh sftp shell"
+
+    assert texts.message ==
+             "Run the -C command in fly ssh sftp shell\n\nReported in superfly/flyctl issue 3577: \"sftp -C x ignored\".\nTestX reproduces it and fails without this change.\n"
+
+    unfilled = Draft.texts(run, test, w, fix, title: " @ # ", docs: "yes")
+    assert unfilled.title == "" and unfilled.docs == nil
+    refute unfilled.body =~ "[x]"
   end
 end

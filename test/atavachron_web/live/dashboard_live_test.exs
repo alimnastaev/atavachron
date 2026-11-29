@@ -455,7 +455,9 @@ defmodule AtavachronWeb.DashboardLiveTest do
     {:ok, view, _html} = live(conn, ~p"/")
     card = view |> element("#draft-#{run.id}") |> render()
 
-    assert card =~ ~s(value="Fix: flyctl ssh sftp shell -C not working")
+    refute card =~ "Fix: flyctl"
+    assert has_element?(view, ~s(#draft-form-#{run.id} input[name="title"][required]))
+    assert has_element?(view, ~s(#draft-form-#{run.id} input[name="docs"][value="na"]))
     assert card =~ "### Change Summary"
     assert card =~ "superfly/flyctl#3577"
     assert card =~ "atavachron/run-#{run.id}-issue-3577"
@@ -503,5 +505,18 @@ defmodule AtavachronWeb.DashboardLiveTest do
     refute row =~ "fix chosen"
     refute has_element?(view, "#draft-#{run.id}")
     refute html =~ "Can&#39;t draft a pull request"
+  end
+
+  test "the PR text on the page follows the title and box a person gives", %{conn: conn} do
+    run = run_ready_to_draft()
+    {:ok, view, _html} = live(conn, ~p"/")
+
+    html =
+      view
+      |> element("#draft-form-#{run.id}")
+      |> render_change(%{"run" => "#{run.id}", "title" => "Run the -C command", "docs" => "na"})
+
+    assert html =~ "- [x] n/a"
+    assert html =~ "Run the -C command\n\nReported in superfly/flyctl issue 3577"
   end
 end
