@@ -27,6 +27,7 @@ defmodule Atavachron.Attempt do
   """
   use GenServer, restart: :temporary
   require Logger
+  import Ecto.Query, only: [from: 2]
 
   alias Atavachron.Records.Attempt, as: AttemptRecord
   alias Atavachron.{Claude, Firewall, Repo, Repro, SpriteClient, Workers}
@@ -341,17 +342,33 @@ defmodule Atavachron.Attempt do
     result
   end
 
+  # The row continues the run's numbering for this label instead of taking the
+  # controller's count: choosing a fix again after its replay failed queues a
+  # new W job whose tries start at 1, while tries 1 and 2 are already on record
+  # (run 15, Nov 28: the insert crashed on the unique index, on both workers).
+  # The controller's count still decides retries; nothing finds a row by number.
   defp start_record(job, worker) do
     %AttemptRecord{}
     |> AttemptRecord.changeset(%{
       run_id: job.run_id,
       worker_id: worker.id,
       label: job.label,
-      try_number: job.try,
+      try_number: next_try(job.run_id, job.label),
       state: "running",
       started_at: DateTime.utc_now()
     })
     |> Repo.insert!()
+  end
+
+  defp next_try(run_id, label) do
+    last =
+      from(a in AttemptRecord,
+        where: a.run_id == ^run_id and a.label == ^label,
+        select: max(a.try_number)
+      )
+      |> Repo.one()
+
+    (last || 0) + 1
   end
 
   defp finish(record, attrs) do

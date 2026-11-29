@@ -431,4 +431,43 @@ defmodule Atavachron.AttemptTest do
     assert %{state: "failed", error: "fix: the fix didn't apply to a clean copy (exit 1)"} =
              Repo.get_by!(AttemptRecord, run_id: run.id, label: "W")
   end
+
+  # Choosing a fix again after its replay failed queues a new job whose tries
+  # start at 1 (run 15, Nov 28: W tries 1 and 2 were on record, and the insert
+  # crashed on the unique index). The new row continues the numbering.
+  test "a later job for the same step continues the numbering and keeps earlier tries",
+       %{run: run} do
+    worker = Workers.get!(@worker)
+
+    for n <- [1, 2] do
+      %AttemptRecord{}
+      |> AttemptRecord.changeset(%{
+        run_id: run.id,
+        worker_id: worker.id,
+        label: "A",
+        try_number: n,
+        state: "failed",
+        error: "diff: error"
+      })
+      |> Repo.insert!()
+    end
+
+    script([{:out, "fixed\n"}, {:exit, 0}])
+    assert run_attempt(job(run)) == :normal
+
+    rows =
+      Repo.all(
+        from(a in AttemptRecord,
+          where: a.run_id == ^run.id and a.label == "A",
+          order_by: a.try_number,
+          select: {a.try_number, a.state, a.error}
+        )
+      )
+
+    assert rows == [
+             {1, "failed", "diff: error"},
+             {2, "failed", "diff: error"},
+             {3, "finished", nil}
+           ]
+  end
 end
