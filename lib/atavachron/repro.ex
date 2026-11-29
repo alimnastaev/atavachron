@@ -232,6 +232,37 @@ defmodule Atavachron.Repro do
 
   def changed_paths(_none), do: []
 
+  @index_line ~r/\Aindex ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})((?: [0-7]{6})?)\z/
+
+  @doc """
+  Whether two diffs make exactly the same change. Git shortens the blob hashes
+  on `index` lines to a length that depends on the copy of the repository, so
+  two workers can print one change with different lengths (run 15, Nov 29).
+  Every other line must be identical, and each pair of `index` lines must have
+  the same mode and hashes where one is the start of the other.
+  """
+  @spec same_change?(String.t() | nil, String.t() | nil) :: boolean()
+  def same_change?(a, b) when is_binary(a) and is_binary(b) do
+    a_lines = String.split(a, "\n")
+    b_lines = String.split(b, "\n")
+
+    length(a_lines) == length(b_lines) and
+      Enum.all?(Enum.zip(a_lines, b_lines), fn {x, y} -> x == y or same_index?(x, y) end)
+  end
+
+  def same_change?(_a, _b), do: false
+
+  defp same_index?(x, y) do
+    with [_, x_old, x_new, x_mode] <- Regex.run(@index_line, x),
+         [_, y_old, y_new, y_mode] <- Regex.run(@index_line, y) do
+      x_mode == y_mode and same_hash?(x_old, y_old) and same_hash?(x_new, y_new)
+    else
+      _not_index_lines -> false
+    end
+  end
+
+  defp same_hash?(x, y), do: String.starts_with?(x, y) or String.starts_with?(y, x)
+
   # Step 6: a chosen fix's code goes onto the approved test on a clean worker.
   @replay_script ~S"""
   # atavachron replay

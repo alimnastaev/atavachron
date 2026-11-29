@@ -10,7 +10,7 @@ defmodule Atavachron.Gate do
        applies that test to a freshly cleaned worker and runs it three times.
        If the check refuses it, the run is "cannot_reproduce", with the reason.
     3. When V ends, the run moves to "repro_review" only if the verdict is
-       "reproduced" and V's diff is exactly R's: the test changed nothing else
+       "reproduced" and V's diff is the same change as R's: the test changed nothing else
        while it ran. Anything else is "cannot_reproduce", with the reason.
     4. A person decides. `reject/1` ends the run as "cannot_reproduce".
        `approve/2` moves it to "attempting" and queues fix attempts A, B and C,
@@ -293,7 +293,8 @@ defmodule Atavachron.Gate do
     :exit, _down -> false
   end
 
-  # V ended: the verdict must be "reproduced", and V's diff exactly R's.
+  # V ended: the verdict must be "reproduced", and V's diff the same change as
+  # R's (`Repro.same_change?/2`).
   defp verified(run, %Attempt{state: "finished"} = v) do
     verdict = Map.get(v.evidence || %{}, "fixer") || %{}
     record = Map.merge(run.repro || %{}, Map.take(verdict, ~w(verdict reason runs failure)))
@@ -303,7 +304,7 @@ defmodule Atavachron.Gate do
         reason = verdict["reason"] || "the test didn't reproduce the bug"
         move(run.id, "cannot_reproduce", reason, record)
 
-      v.diff != record["diff"] ->
+      not Repro.same_change?(v.diff, record["diff"]) ->
         reason = "the test changed the repository while it ran"
 
         move(

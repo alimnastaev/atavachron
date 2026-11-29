@@ -359,3 +359,29 @@ Tested before registering worker-b, from the laptop with `sprite api` and `sprit
   baseline's size.
 - Bug: smoke runs end in "fix_review" like real runs, so the Runs list showed "fix
   chosen:" with no label, and a Draft PR card with an error.
+- Fix deployed: smoke runs show as passed, with no Draft PR card. Run 13 (worker-a)
+  cost $0.058, run 14 (worker-b) $0.028.
+- Correction: a restore brings back the network policy as it was when the checkpoint was
+  taken. The baseline was taken with no rules, so restoring it leaves the worker open
+  until the cleaner re-arms the firewall (Nov 25: set, read back, one attempt, restore,
+  read back empty). A checkpoint taken with rules set is untested. The report to Fly
+  says exactly this.
+
+## Nov 28: a checkpoint carries its network policy
+
+Tested on worker-b with the harness paused (concurrency 0):
+- Rules before: allow api.sprites.dev, deny everything else.
+- Checkpoint v10 taken with those rules ("policy test: taken with rules").
+- Rules changed to three (added allow example.org); read back three.
+- Restored v10 (a few seconds): the rules read back as the original two, and the
+  example.org rule was gone.
+- So a restore brings back the network policy as it was when the checkpoint was taken.
+  The baselines were taken with no rules, which is why every restore left a worker open
+  until the cleaner re-armed it. This corrects "a restore wipes the policy".
+- Cleanup: v10 deleted, and the harness redeployed, so every worker was cleaned from its
+  real baseline and re-armed.
+- Possible improvement: take baselines with the firewall set, so a restore brings it back
+  by itself; keep the re-arm and read-back as the check.
+- Nov 29, 00:02 UTC, after the policy test: worker-b's boot restore took 117 s (was
+  cold), against 20 to 27 s before. So restore times vary on both workers, from about
+  20 s to 2 minutes, and age alone doesn't explain worker-a's slowness.

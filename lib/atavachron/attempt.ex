@@ -40,9 +40,11 @@ defmodule Atavachron.Attempt do
                   "status --porcelain --untracked-files=all 2>/dev/null"
 
   # The repo's own git config can run commands (fsmonitor, hooks, external
-  # diff), so all of it is switched off. It runs sealed anyway.
+  # diff), so all of it is switched off. It runs sealed anyway. Full hashes
+  # (--full-index): git shortens them to a length that depends on the copy of
+  # the repository, so two workers would print the same change differently.
   @diff_script "git add -A && git -c core.fsmonitor=false -c core.hooksPath=/dev/null " <>
-                 "diff --cached --no-ext-diff --no-textconv --no-color"
+                 "diff --cached --full-index --no-ext-diff --no-textconv --no-color"
   @fix_timeout :timer.minutes(15)
   # After a fix: 3 runs of the approved test (2 minutes each, plus building),
   # then the package's tests once (5 minutes, plus building).
